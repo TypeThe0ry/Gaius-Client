@@ -1,0 +1,6 @@
+gaius-source-patch 2
+base 0215c172bea7c6ab35d0201e21e42a1d62c68c15ce17b55480c8e3b884e41acb
+result 91133b505a06965da1279481c4125b5a66a679388e7e1b74006eb5745592f85f
+@@ 232 2
++        write(node, root.resolve(LEVEL_RENDERER + ".class"));
++        System.out.println("Patched 26.3 reusable LevelRenderer draw-group cache");

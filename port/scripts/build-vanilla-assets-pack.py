@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import importlib.util
 import json
 import os
 import struct
@@ -14,12 +15,31 @@ from pathlib import Path
 
 
 MAGIC = b"GAIUSVP1"
+EDITION_TEXTURE = "assets/minecraft/textures/gui/title/edition.png"
+GAIUS_EDITION_TEXTURE = (Path(__file__).resolve().parents[1] / "src/main/resources"
+                        / EDITION_TEXTURE.replace("assets/minecraft/", "assets/gaius/", 1))
+
+
+def edition_texture_bytes() -> bytes:
+    """Return the browser title edition texture (from file if present, else generated deterministically)."""
+    if GAIUS_EDITION_TEXTURE.is_file():
+        return GAIUS_EDITION_TEXTURE.read_bytes()
+    spec = importlib.util.spec_from_file_location(
+        "gaius_edition_texture", Path(__file__).resolve().with_name("gaius_edition_texture.py")
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError("missing gaius_edition_texture.py generator")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.render_png()
 REQUIRED_RESOURCES = {
+    EDITION_TEXTURE,
     "assets/minecraft/atlases/blocks.json",
     "assets/minecraft/atlases/gui.json",
     "assets/minecraft/atlases/items.json",
     "assets/minecraft/font/include/unifont.json",
     "assets/minecraft/font/unifont.zip",
+    "pack.mcmeta",
     "assets/minecraft/lang/en_us.json",
     "assets/minecraft/lang/zh_cn.json",
     "assets/minecraft/lang/es_es.json",
@@ -36,7 +56,7 @@ REQUIRED_RESOURCES = {
 
 
 def is_external_resource(name: str) -> bool:
-    return name == "pack.png" or name.startswith(("assets/", "data/"))
+    return name in ("pack.png", "pack.mcmeta") or name.startswith(("assets/", "data/"))
 
 
 def checked_resource_names(resource_list: Path) -> list[str]:
@@ -74,7 +94,11 @@ def build(resource_list: Path, client_jar: Path, generated_resources: Path, outp
     with zipfile.ZipFile(client_jar) as client:
         jar_names = set(client.namelist())
         for name in names:
-            if name in indexed_backgrounds:
+            if name == EDITION_TEXTURE:
+                # Override the browser's built-in pack, not the original client JAR.
+                content = edition_texture_bytes()
+                from_generated += 1
+            elif name in indexed_backgrounds:
                 entry = indexed_backgrounds[name]
                 digest = entry["hash"]
                 source = asset_index.parent.parent / "objects" / digest[:2] / digest

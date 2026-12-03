@@ -15,6 +15,7 @@ import dev.gaius.tools.patches.render.RenderpearlTerrainPatches;
 import dev.gaius.tools.patches.resources.RenderpearlResourcePatches;
 import dev.gaius.tools.patches.serverworker.RenderpearlServerWorkerPatches;
 import dev.gaius.tools.patches.worldgen.RenderpearlWorldgenPatches;
+import dev.gaius.tools.patches.worldgen.FeaturesStatusPatches;
 import dev.gaius.tools.patches.worldgen.WorldgenStrictMath;
 import java.io.IOException;
 import java.nio.file.Path;
@@ -175,6 +176,13 @@ public final class Minecraft263BrowserPatcher {
                 () -> RenderpearlWorldgenPatches.patchMaterialRuleContextDirectBiomeManager(jar, root));
         PatchRegistry.run("WorldgenPatches263.patchChunkGeneratorStructureGroupingCache", "PERF js wasmgc >=26.3",
                 () -> RenderpearlWorldgenPatches.patchChunkGeneratorStructureGroupingCache(jar, root));
+        if (FeaturesStatusPatches.buildEnabled()) {
+            PatchRegistry.run("WorldgenPatches263.patchFeaturesStatusRollback", "FEATURE js wasmgc 26.3", () -> {
+                if (!FeaturesStatusPatches.patchStatusAndRollback(Path.of(jar), root)) {
+                    throw new IllegalStateException("26.3 FEATURES status/rollback shape rejected");
+                }
+            });
+        }
     }
 
     /** The server group (work package P7a): server-worker, platform and network patches. */

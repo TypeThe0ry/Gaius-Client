@@ -1,0 +1,17 @@
+gaius-source-patch 2
+base 5e29bf5c0c7343220ec29494bd3ea08d2b522b056b0bd7d07db5fb6118ca9347
+result 6837104723f8d01d5b3ecf222a3893e2daada6c3f2f87bc9ac783f9ebe0e7ba7
+@@ 1 1
++ *  Copyright Alexey Andreev and TeaVM contributors.
+@@ 14 0
+=2 1
++ *  Modified for Gaius: Retained seen values across the lifetime of the stream.
+@@ 15 0
+=16 1
+@@ 21 0
++/** TeaVM 0.15's distinct double stream with one set for the whole stream (see TDistinctStreamImpl). */
+@@ 22 0
++    private final Set<Double> seen = new HashSet<>();
+=16 1
+@@ 28 7
++        return e -> !seen.add(e) || consumer.test(e);

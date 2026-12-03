@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 import re
 import zipfile
 from pathlib import Path
@@ -20,6 +21,26 @@ SOURCES = ("shaderc", "glslang", "spirv-tools", "spirv-headers", "spirv-cross")
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def loader_bytes(archive: Path | None = None) -> bytes:
+    source = SOURCE / "loader" / LOADER
+    if source.is_file():
+        return source.read_bytes()
+    if archive is None:
+        configured = os.environ.get("GAIUS_SHADER_SOURCE_ARCHIVE")
+        if not configured:
+            raise FileNotFoundError("set GAIUS_SHADER_SOURCE_ARCHIVE to the locked local shader ZIP")
+        archive = Path(configured)
+    pins = json.loads(LOCK.read_bytes())["wasm"]["shader"]
+    data = archive.read_bytes()
+    if len(data) != pins["prebuiltArchive"]["bytes"] or sha256(data) != pins["prebuiltArchive"]["sha256"]:
+        raise ValueError("shader ZIP differs from toolchain.lock")
+    with zipfile.ZipFile(io.BytesIO(data)) as zipped:
+        loader = zipped.read(LOADER)
+    if sha256(loader) != pins["files"][LOADER]:
+        raise ValueError("shader ZIP loader differs from toolchain.lock")
+    return loader
 
 
 def shader_pins(directory: Path) -> dict:
@@ -42,8 +63,8 @@ def shader_pins(directory: Path) -> dict:
         digest = sha256(data)
         if manifest["files"][name] != {"bytes": len(data), "sha256": digest}:
             raise ValueError(f"{name} does not match its manifest size and SHA-256")
-        if name == LOADER and data != (SOURCE / "loader" / LOADER).read_bytes():
-            raise ValueError(f"{name} does not match the loader in this checkout")
+        if name == LOADER and data != loader_bytes():
+            raise ValueError(f"{name} does not match the reference loader")
         hashes[name] = digest
     return {"emscripten": version, "emscriptenCommit": commit, "pinsSha256": sha256(pins_data),
             "manifest": MANIFEST, "manifestSha256": sha256(manifest_data), "files": hashes}

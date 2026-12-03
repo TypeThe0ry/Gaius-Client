@@ -1,0 +1,22 @@
+gaius-source-patch 2
+base da51996ca6e44badf59628edd39e0287a2409fa738e885b08b4f595c1026dfa4
+result 7d9e0be57c1d15c011ec320b06324c1a3642ddffa061361a53af7dbad9f155b5
+@@ 1 1
++ *  Copyright Alexey Andreev and TeaVM contributors.
+@@ 14 0
+=2 1
++ *  Modified for Gaius: Reported the remaining size of the sorted array.
+@@ 15 0
+=16 1
+@@ 21 0
++/**
++ * TeaVM 0.15's sorted stream with an exact size. The stream drains its source into an array
++ * when it is created, so the source's estimate afterwards describes what is left of the source
++ * (nothing, for a spliterator that counts the remaining elements, as fastutil's and Guava's list
++ * spliterators do). TeaVM delegated estimateSize() to that drained source; toArray() of this
++ * stream, or of a stream mapped from it, then allocated too small an array and wrote past its end
++ * (a WebAssembly GC trap; a silently grown or truncated array in the JavaScript build). Vanilla's
++ * LevelStorageSource.loadLevelSummaries sorts the level summaries this way.
+=14 1
+@@ 45 1
++        return array.length - index;

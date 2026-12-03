@@ -9,6 +9,7 @@ file is involved and the network is never used.
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,7 +37,10 @@ class FetchOfflineTest(unittest.TestCase):
         jar.parent.mkdir(parents=True)
         with zipfile.ZipFile(jar, "w") as archive:
             archive.writestr("version.json", json.dumps({"id": "9.9"}))
-            archive.writestr("a/B.class", os.urandom(64))
+            archive.writestr("net/minecraft/client/main/Main.class", os.urandom(64))
+            archive.writestr("META-INF/TEST.SF", b"signature")
+            archive.writestr("META-INF/TEST.RSA", b"certificate")
+            archive.writestr("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\nSHA-256-Digest: ab\r\n cd\r\n\r\n")
         self.jar_sha1 = sha1(jar.read_bytes())
 
         lib_data = os.urandom(128)
@@ -247,9 +251,16 @@ class FetchOfflineTest(unittest.TestCase):
         self.assertIn("not accepted", changed.stderr)
 
     def test_offline_fetch_uses_only_the_local_installation(self):
+        launcher = self.game / "versions/9.9/9.9.json"
+        metadata = json.loads(launcher.read_bytes())
+        metadata["fixture"] = "caf\u00e9"
+        raw = (json.dumps(metadata, ensure_ascii=False, indent="\t").replace("\n", "\r\n") + "\r\n").encode()
+        launcher.write_bytes(raw)
         result = self.patcher("fetch", "9.9", "--offline")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         work = self.root / "work" / "9.9"
+        self.assertEqual((work / "version.json").read_bytes(), raw)
+        self.assertEqual(launcher.read_bytes(), raw)
         self.assertEqual(sha1((work / "client-original.jar").read_bytes()), self.jar_sha1)
         self.assertTrue((work / "libraries/org/example/lib/1.0/lib-1.0.jar").is_file())
         self.assertIn("lib-1.0.jar", (work / "classpath.txt").read_text(encoding="utf-8"))
@@ -260,6 +271,84 @@ class FetchOfflineTest(unittest.TestCase):
         self.assertNotIn(self.unselected, names)
         manifest = json.loads((work / "fetch-manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["downloaded"], 0)
+
+    def test_wrong_launcher_client_hash_is_rejected_before_staging_metadata(self):
+        launcher = self.game / "versions/9.9/9.9.json"
+        metadata = json.loads(launcher.read_bytes())
+        metadata["downloads"]["client"]["sha1"] = "0" * 40
+        launcher.write_text(json.dumps(metadata), encoding="utf-8")
+        result = self.patcher("fetch", "9.9", "--offline")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not describe the official", result.stderr)
+        self.assertFalse((self.root / "work/9.9/version.json").exists())
+        self.assertEqual(self.verify(ok=False)["client"]["failed"][0]["reason"], "version-metadata-invalid")
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "requires Bash and jq")
+    def test_staged_named_client_is_normalized_without_changing_original_inputs(self):
+        repo = PATCHER.parents[1]
+        source = self.root / "source"
+        (source / "patcher").mkdir(parents=True)
+        for rel in ("port/config.json", "port/scripts/version-profile.sh", "port/scripts/remap-client.sh",
+                    "port/scripts/run-python.sh", "apps/bridge/browser-full-path-artifact-contract-smoke.mjs"):
+            (source / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(repo / rel, source / rel)
+        profile = json.loads((repo / "port/versions/26.3.json").read_text(encoding="utf-8"))
+        profile.update(json.loads((self.bundle / "profiles/9.9.json").read_bytes()))
+        for key in ("databaseName", "prefix", "opfsDirectory"):
+            profile["storage"][key] = profile["storage"][key].replace("26.3", "9.9")
+        (source / "port/versions").mkdir()
+        (source / "port/versions/9.9.json").write_text(json.dumps(profile), encoding="utf-8")
+        output = self.root / "build"
+        launcher = self.game / "versions/9.9/9.9.jar"
+        original = launcher.read_bytes()
+        self.compile_input_probe()
+        result = subprocess.run(["java", "-cp", str(self.root), "StageClientInputs", str(source), str(output),
+                                 "fetch", "9.9", "--accept-terms", "--offline", "--profiles",
+                                 str(self.bundle / "profiles"), "--minecraft-dir", str(self.game),
+                                 "--work-root", str(self.root / "work")], capture_output=True, text=True)
+        log = output / "remap.log"
+        self.assertEqual(result.returncode, 0, result.stderr + (log.read_text() if log.exists() else ""))
+        staged = output / "tool/port/work/9.9"
+        self.assertEqual(launcher.read_bytes(), original)
+        self.assertEqual((staged / "client-original.jar").read_bytes(), original)
+        self.assertEqual((staged / "version.json").read_bytes(), launcher.with_suffix(".json").read_bytes())
+        with zipfile.ZipFile(staged / "client-named.jar") as named, zipfile.ZipFile(launcher) as signed:
+            self.assertEqual(set(named.namelist()), set(signed.namelist()) - {"META-INF/TEST.SF", "META-INF/TEST.RSA"})
+            self.assertEqual(named.read("META-INF/MANIFEST.MF"), b"Manifest-Version: 1.0\r\n\r\n")
+            for entry in ("net/minecraft/client/main/Main.class", "version.json"):
+                self.assertEqual(named.read(entry), signed.read(entry))
+
+    def compile_input_probe(self):
+        subprocess.run(["javac", "-d", str(self.root), str(PATCHER),
+                        str(Path(__file__).with_name("StageClientInputs.java"))], check=True)
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    def test_wasm_recipe_keeps_js_resource_inputs_and_separate_wasm_overlay(self):
+        scripts = self.root / "tool/port/scripts"
+        scripts.mkdir(parents=True)
+        (scripts / "prepare-wasmgc-resources.sh").write_text('''set -eu
+printf '%s\\n' "$@" "$GAIUS_TEAVM_TARGET" "$GAIUS_OVERLAY_DIRECTORY" "$GAIUS_BUILD_ROOT" "$GAIUS_DIST_DIRECTORY"
+touch resources-ready
+''', encoding="utf-8")
+        (scripts / "build-overlays.sh").write_text('''set -eu
+test -f resources-ready
+printf '%s\\n' "$GAIUS_VERSION_PROFILE_PATH" "$GAIUS_TEAVM_TARGET" "$GAIUS_OVERLAY_DIRECTORY"
+''', encoding="utf-8")
+        self.compile_input_probe()
+        release = json.loads(subprocess.check_output(["java", "-cp", str(self.root), "PrepareWasmInputs",
+                                                      str(self.root)], text=True))
+        build = self.root / "build"
+        resource_root = Path(release["GAIUS_WASMGC_RESOURCE_ROOT"])
+        resource_dist = Path(release["GAIUS_WASMGC_RESOURCE_DIST"])
+        wasm = Path(release["GAIUS_OVERLAY_DIRECTORY"])
+        self.assertEqual(len({resource_root, resource_dist, wasm, build / "overlays"}), 4)
+        self.assertTrue(all(path.is_relative_to(build) and path != build for path in (resource_root, resource_dist, wasm)))
+        self.assertEqual((self.root / "wasmgc-resources.log").read_text().splitlines(),
+                         ["26.3", "js", str(build / "overlays"), str(resource_root), str(resource_dist)])
+        self.assertEqual((self.root / "wasmgc-overlays.log").read_text().splitlines(),
+                         ["versions/26.3.json", "wasmgc", str(wasm)])
+        self.assertEqual((release["GAIUS_BUILD_ROOT"], release["GAIUS_DIST_DIRECTORY"]),
+                         (str(build), str(self.root / "dist")))
 
     def test_tampered_jar_is_rejected_offline(self):
         jar = self.game / "versions" / "9.9" / "9.9.jar"

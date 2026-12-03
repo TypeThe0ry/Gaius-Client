@@ -100,7 +100,10 @@ public final class BrowserSdl {
 
     /** Monotonic nanoseconds; Minecraft's NanoTimeSource and Blaze3D.getTime. */
     public static long SDL_GetTicksNS() {
-        return (long) (BrowserSdlDom.nowMillis() * 1_000_000.0);
+        double millis = dev.gaius.browser.JsBatch.enabled()
+                ? dev.gaius.browser.HostClock.nowMillis()
+                : BrowserSdlDom.nowMillis();
+        return (long) (millis * 1_000_000.0);
     }
 
     public static String SDL_GetPlatform() {

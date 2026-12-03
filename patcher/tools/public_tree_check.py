@@ -2,7 +2,8 @@
 """Refuse a source tree that is not safe to publish.
 
 Runs on the tree that export_public_tree.py produces (and in the public
-repository's CI). A tree fails when any file:
+repository's CI). A tree fails when any path matches private derived game
+metadata, regardless of content exceptions, or when any file:
 
   * sits under a net/minecraft or com/mojang package directory and is not
     listed in patcher/vanilla-package-allowlist.txt (Gaius-written classes
@@ -44,6 +45,29 @@ BLOCKED_SUFFIXES = {
     ".nbt", ".mca", ".dat", ".bin", ".pack",
 }
 VANILLA_PACKAGES = (("net", "minecraft"), ("com", "mojang"))
+# Keep in sync with the private derived metadata block in public-allowlist.txt.
+# Absolute patterns anchor the check at the export root. Each * spans one component.
+PRIVATE_METADATA_PATHS = (
+    "/apps/bridge/protocols/774.json",
+    "/apps/bridge/protocols/776.json",
+    "/apps/bridge/protocols/777.json",
+    "/patcher/asset-selection.json",
+    "/patcher/recipes/legacy-js-263/edits/patch-manifest.js.gpatch",
+    "/patcher/recipes/legacy-js-263/patch-manifest.local.json",
+    "/port/mc/profiles/*/kernel-mirror.lock",
+    "/port/mc/profiles/*/patch-manifest*.json",
+    "/port/mc/profiles/*/spi.fingerprint",
+    "/port/mc/profiles/*/usage.lock",
+    "/port/native/kernel-classes/features.txt",
+    "/port/native/kernel-mirror.toml",
+    "/port/native/reviews/features-lock-entry.json",
+    "/port/native/reviews/mesh-vertex-stride.json",
+    "/port/native/reviews/ore-lock-entries.json",
+    "/port/scripts/link-gap/known-*.json",
+    "/port/tools/patchkit/acknowledgements.json",
+    "/port/tools/patchkit/classification.tsv",
+    "/port/tools/target-skips/*.txt",
+)
 IPV4 = re.compile(r"(?<![\d.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![\d.])")
 ALLOWED_IPV4 = {"127.0.0.1", "0.0.0.0", "255.255.255.255"}
 ASCII_TOKEN = re.compile(r"[a-z0-9]+")
@@ -196,12 +220,18 @@ def check_tree(root: Path, args: argparse.Namespace) -> list[str]:
     if args.require_hash_scan and not vanilla:
         findings.append("hash scan requested but no --vanilla-jar/--asset-index/--vanilla-hashes was given")
 
-    for file in sorted(p for p in root.rglob("*") if p.is_file()):
+    for file in sorted(root.rglob("*")):
         relative = PurePosixPath(file.relative_to(root).as_posix())
         if relative.parts[0] == ".git":
             continue
-        data = file.read_bytes()
         rel = str(relative)
+        metadata_path = PurePosixPath("/") / relative
+        if any(metadata_path.match(pattern) for pattern in PRIVATE_METADATA_PATHS):
+            findings.append(f"{rel}: private derived game metadata")
+            continue
+        if not file.is_file():
+            continue
+        data = file.read_bytes()
 
         if in_vanilla_package(relative) and rel not in package_allow:
             findings.append(f"{rel}: file in a vanilla package directory")

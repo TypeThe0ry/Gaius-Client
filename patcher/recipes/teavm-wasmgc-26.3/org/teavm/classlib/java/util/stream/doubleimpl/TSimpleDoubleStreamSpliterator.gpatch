@@ -1,0 +1,20 @@
+gaius-source-patch 2
+base 65c2823f32d085747381bcb24b22ee87cc06335daa66731a1e7b786d76705ac3
+result df9d3b6b9c09817123fa9933130bb9839092f8ff4acbe9ec81e0f3a96eceef40
+@@ 1 1
++ *  Copyright Alexey Andreev (TeaVM).
+@@ 14 0
+=2 1
++ *  Modified for Gaius: Corrected tryAdvance to report only delivered elements.
+@@ 15 0
+=16 1
+@@ 20 0
++/**
++ * TeaVM 0.15's spliterator of a DoubleStream, with tryAdvance() returning whether it passed an
++ * element to the action (TeaVM returned true also from the call that found the stream exhausted);
++ * see TSimpleStreamSpliterator.
+=14 1
+@@ 50 1
++        return foundItems;
+@@ 54 1
++    public Spliterator.OfDouble trySplit() {

@@ -897,6 +897,12 @@ public final class BrowserGpuBufferPoolCache {
     }
 
     private static boolean browserContextAvailable() {
+        if (JsBatch.enabled()) {
+            int cached = JsBatch.webGpuContextAvailable();
+            if (cached >= 0) {
+                return cached != 0;
+            }
+        }
         try {
             return browserContextAvailableJs();
         } catch (Throwable failure) {

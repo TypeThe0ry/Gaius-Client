@@ -110,10 +110,26 @@
     const settings = options || {};
     const budget = (Number(settings.budgetMB) || 384) * MB;
     const minGapMs = Number(settings.minGapMs) || 4000;
-    const emergency = (Number(settings.emergencyMB) || Infinity) * MB;
-    const emergencyGrowth = (Number(settings.emergencyGrowthMB) || 256) * MB;
-    const emergencyGapMs = Number(settings.emergencyGapMs) || 30000;
+    let emergency = (Number(settings.emergencyMB) || Infinity) * MB;
+    let emergencyGrowth = (Number(settings.emergencyGrowthMB) || 256) * MB;
+    let emergencyGapMs = Number(settings.emergencyGapMs) || 30000;
+    let onCollect = null;
     const tickMs = 1000;
+    state.configure = function (next) {
+      if (!next || typeof next !== "object") return;
+      if (next.emergencyMB !== undefined && Number.isFinite(Number(next.emergencyMB)) && Number(next.emergencyMB) > 0) {
+        emergency = Number(next.emergencyMB) * MB;
+      }
+      if (next.emergencyGrowthMB !== undefined && Number.isFinite(Number(next.emergencyGrowthMB)) && Number(next.emergencyGrowthMB) > 0) {
+        emergencyGrowth = Number(next.emergencyGrowthMB) * MB;
+      }
+      if (next.emergencyGapMs !== undefined && Number.isFinite(Number(next.emergencyGapMs)) && Number(next.emergencyGapMs) >= 1000) {
+        emergencyGapMs = Number(next.emergencyGapMs);
+      }
+      if (next.onCollect === null || typeof next.onCollect === "function") {
+        onCollect = next.onCollect;
+      }
+    };
     function collect(reason) {
       const started = perf && typeof perf.now === "function" ? perf.now() : 0;
       try {
@@ -125,6 +141,9 @@
       state.lastReason = reason;
       if (typeof settings.afterCollect === "function") {
         try { settings.afterCollect(reason); } catch (_) { /* advisory */ }
+      }
+      if (typeof onCollect === "function") {
+        try { onCollect(reason); } catch (_) { /* advisory */ }
       }
       if (state.log.length < 32) {
         state.log.push([Date.now(), reason, perf && typeof perf.now === "function" ? Math.round(perf.now() - started) : -1]);
@@ -415,6 +434,45 @@
     global.__gaiusRd32TraceGet = () => trace.snapshot();
     raf = requestAnimationFrame(appendFrame);
   }
+
+  // Automatic high-render-distance memory cap (RD >= 20) to keep page + integrated server +
+  // kernel Worker V8 isolates inside the shared 4 GiB V8 pointer-compression cage.
+  // RD8-RD19 remain completely unchanged. ?rd32memcap=0 forces off; ?rd32memcap=1 forces on.
+  const RD32_MEMCAP_THRESHOLD = 20;
+  const RD32_MEMCAP_KERNEL_MAX = 4;
+  const RD32_MEMCAP_IDLE_UNLOAD_MS = 10000;
+  const rd32MemCapMode = (() => {
+    const raw = params.get("rd32memcap");
+    if (raw === null || raw === "" || raw === "auto") return "auto";
+    if (/^(0|off|false|no)$/i.test(raw)) return "off";
+    if (/^(1|on|true|yes)$/i.test(raw)) return "on";
+    return "auto";
+  })();
+  const rd32MemCapState = global.__gaiusRd32MemCap = {
+    mode: rd32MemCapMode,
+    threshold: RD32_MEMCAP_THRESHOLD,
+    active: rd32MemCapMode === "on",
+    renderDistance: null,
+    kernelMaxSize: rd32MemCapMode === "on" ? RD32_MEMCAP_KERNEL_MAX : null,
+    serverGcHints: 0,
+  };
+  let activeServerWorker = null;
+  let notifyRd32ServerGcHint = null;
+  function configurePageHeapGuardForRdCap(active) {
+    const guard = global.__gaiusHeapGuard;
+    if (!guard || typeof guard.configure !== "function") return;
+    if (active) {
+      guard.configure({
+        emergencyMB: 850, emergencyGrowthMB: 192, emergencyGapMs: 20000,
+        onCollect: (reason) => {
+          if (typeof notifyRd32ServerGcHint === "function") notifyRd32ServerGcHint(reason);
+        },
+      });
+    } else {
+      guard.configure({emergencyMB: 1100, emergencyGrowthMB: 256, emergencyGapMs: 30000, onCollect: null});
+    }
+  }
+  configurePageHeapGuardForRdCap(rd32MemCapState.active);
 
   // Opt-in bounded timeline for release investigations.  Normal boots do not allocate an
   // observer, timer, or sample buffer.  The portable artifact can therefore be profiled with
@@ -2303,13 +2361,24 @@
         record("kernels-unavailable", "no kernel worker script");
         return null;
       }
-      const created = global.GaiusKernelRuntime.create(Object.assign({kernels: manifest.kernels}, manifest.worker));
+      const options = Object.assign({kernels: manifest.kernels}, manifest.worker);
+      // Limit per-worker kernel memory replication before the first instance is loaded when
+      // rd32memcap is already active (explicit ?rd32memcap=1 or RD >= 20 already observed).
+      if (rd32MemCapState.active) {
+        options.maxSize = RD32_MEMCAP_KERNEL_MAX;
+        options.idleUnloadMs = RD32_MEMCAP_IDLE_UNLOAD_MS;
+      }
+      const created = global.GaiusKernelRuntime.create(options);
       // Factory callbacks can tear down this document before the runtime is published.
       if (kernelsTerminated) {
         if (created && typeof created.terminate === "function") created.terminate();
         return null;
       }
       runtimeInstance = created;
+      if (rd32MemCapState.active) {
+        if (typeof created.setMaxSize === "function") created.setMaxSize(RD32_MEMCAP_KERNEL_MAX);
+        if (typeof created.setIdleUnloadMs === "function") created.setIdleUnloadMs(RD32_MEMCAP_IDLE_UNLOAD_MS);
+      }
       // Keep the page-owned runtime reachable by lifecycle teardown.  The successor must not
       // inherit a renderer full of workers/wasm instances while the old document is unloading.
       global.__gaiusKernelRuntime = created;
@@ -2323,6 +2392,217 @@
     return runtimePromise;
   }
 
+  function applyRd32MemCap(distance) {
+    const parsed = Number(distance);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      rd32MemCapState.renderDistance = Math.floor(parsed);
+    }
+    const shouldCap = rd32MemCapMode === "on"
+      || (rd32MemCapMode === "auto"
+        && Number.isFinite(rd32MemCapState.renderDistance)
+        && rd32MemCapState.renderDistance >= RD32_MEMCAP_THRESHOLD);
+    const changed = rd32MemCapState.active !== shouldCap;
+    rd32MemCapState.active = shouldCap;
+    rd32MemCapState.kernelMaxSize = shouldCap ? RD32_MEMCAP_KERNEL_MAX : null;
+    if (changed) {
+      configurePageHeapGuardForRdCap(shouldCap);
+    }
+    if (runtimeInstance && !runtimeInstance.terminated) {
+      if (typeof runtimeInstance.setMaxSize === "function") {
+        runtimeInstance.setMaxSize(shouldCap ? RD32_MEMCAP_KERNEL_MAX : null);
+      }
+      if (typeof runtimeInstance.setIdleUnloadMs === "function") {
+        runtimeInstance.setIdleUnloadMs(shouldCap ? RD32_MEMCAP_IDLE_UNLOAD_MS : null);
+      }
+    }
+    // Keep the teleport guard's auto threshold tied to the same effective RD signal as the
+    // memory cap: RD20+ arms it, RD8-RD19 leave it completely inert.
+    if (typeof updateTpGuardForRenderDistance === "function") {
+      updateTpGuardForRenderDistance(rd32MemCapState.renderDistance);
+    }
+    return shouldCap;
+  }
+
+  notifyRd32ServerGcHint = function (reason) {
+    if (!rd32MemCapState.active) return;
+    if (reason !== "emergency" && reason !== "budget") return;
+    if (activeServerWorker && typeof activeServerWorker.postMessage === "function") {
+      try {
+        activeServerWorker.postMessage({type: "rd32-gc-hint", reason: String(reason)});
+        rd32MemCapState.serverGcHints++;
+      } catch (_) { /* worker gone */ }
+    }
+    if (runtimeInstance && !runtimeInstance.terminated && typeof runtimeInstance.trimNow === "function") {
+      try { runtimeInstance.trimNow(); } catch (_) { /* advisory */ }
+    }
+  };
+
+  // Teleport catch-up guard. A long /tp (or any large horizontal jump) makes the client reset
+  // whole render sections at the same time as the integrated server drops the source region
+  // and materializes the destination, so both sides briefly hold old and new meshes, chunk
+  // holders and GPU staging. When the jump is observed, collect the page heap once, ask the
+  // server Worker's heap guard to collect before the new region is fully in flight, trim idle
+  // kernel Workers, and keep the section scheduler's in-flight window and per-frame GPU staging
+  // small for a short window. Only scheduling and collection change; world data, meshes and the
+  // save format are untouched.
+  //
+  // Default is `auto`: installed only once the observed effective render distance is >= 20, which
+  // matches the existing rd32memcap threshold. RD8-RD19 stay completely inert: no state object,
+  // no sampling timer, no manual-arm hook, no scheduler budget call, and no per-frame guard read
+  // in BrowserRenderScheduler. `?tpguard=0` forces off; `?tpguard=1` forces on even below RD20
+  // (for A/B runs and tests). Dropping back below RD20 uninstalls the sampler and restores the
+  // stock scheduler budget.
+  const TP_GUARD_THRESHOLD = 48;
+  const TP_GUARD_RD_THRESHOLD = 20;
+  const TP_GUARD_WINDOW_MS = 30000;
+  const TP_GUARD_RETRIGGER_MS = 5000;
+  const TP_GUARD_SUSTAINED_MS = 3000;
+  const TP_GUARD_SUSTAINED_BLOCKS_PER_SECOND = 16;
+  const tpGuardMode = (() => {
+    const raw = params.get("tpguard");
+    if (raw === null || raw === "" || raw === "auto") return "auto";
+    if (/^(0|off|false|no)$/i.test(raw)) return "off";
+    if (/^(1|on|true|yes)$/i.test(raw)) return "on";
+    return "auto";
+  })();
+  let tpGuardRenderDistance = null;
+  let tpGuardLastX = null, tpGuardLastY = null, tpGuardLastZ = null;
+  let tpGuardAnchorX = null, tpGuardAnchorZ = null, tpGuardAnchorAt = 0;
+  function tpGuardClock() {
+    return global.performance && typeof global.performance.now === "function" ? global.performance.now() : global.Date.now();
+  }
+  // The guard's scheduler half is a budget swap in BrowserRenderScheduler, not a per-frame
+  // switch. It is applied only when a 30 s window opens or closes.
+  function tpGuardSetSchedulerBudget(active) {
+    const exports = global.__gaiusWasm && global.__gaiusWasm.exports;
+    // TeaVM wasm-gc exports a class with @JSExport static methods as a global object named
+    // after the Java class; older builds also expose the method directly.
+    const scheduler = exports && exports.BrowserRenderScheduler;
+    const fn = (scheduler && scheduler.setTpGuardBudget)
+      || (scheduler && scheduler.default && scheduler.default.setTpGuardBudget)
+      || (exports && exports.setTpGuardBudget)
+      || global.setTpGuardBudget;
+    if (typeof fn === "function") { try { fn(active); } catch (_) { /* advisory */ } }
+  }
+  function tpGuardTrigger(from, to, distance, source) {
+    const state = global.__gaiusTpGuard;
+    if (!state || !state.enabled) return;
+    const now = tpGuardClock();
+    if (now - state.lastTriggerAt < TP_GUARD_RETRIGGER_MS) return;
+    state.lastTriggerAt = now;
+    state.active = true;
+    state.activeUntil = now + TP_GUARD_WINDOW_MS;
+    state.activations++;
+    state.last = to || null;
+    if (state.triggers.length < 32) {
+      state.triggers.push({atWall: global.Date.now(), atMs: Math.round(now), source, from, to, distance});
+    }
+    const guard = global.__gaiusHeapGuard;
+    if (guard && typeof guard.collect === "function") { try { guard.collect("tpguard"); } catch (_) { /* advisory */ } }
+    if (typeof notifyRd32ServerGcHint === "function") { try { notifyRd32ServerGcHint("emergency"); } catch (_) { /* advisory */ } }
+    if (runtimeInstance && !runtimeInstance.terminated && typeof runtimeInstance.trimNow === "function") {
+      try { runtimeInstance.trimNow(); } catch (_) { /* advisory */ }
+    }
+    tpGuardSetSchedulerBudget(true);
+    if (state.restoreTimer !== null) {
+      try { global.clearTimeout(state.restoreTimer); } catch (_) { /* advisory */ }
+    }
+    state.restoreTimer = global.setTimeout(function () {
+      state.restoreTimer = null;
+      state.active = false;
+      state.activeUntil = 0;
+      tpGuardSetSchedulerBudget(false);
+    }, TP_GUARD_WINDOW_MS);
+  }
+  function tpGuardSample() {
+    const state = global.__gaiusTpGuard;
+    if (!state) return;
+    const live = global.__gaiusMinecraftState;
+    const player = live && live.player;
+    if (!player || !live.level) {
+      tpGuardLastX = tpGuardLastY = tpGuardLastZ = tpGuardAnchorX = tpGuardAnchorZ = null;
+      return;
+    }
+    const now = tpGuardClock();
+    if (tpGuardLastX === null) {
+      tpGuardLastX = tpGuardAnchorX = player.x; tpGuardLastY = player.y; tpGuardLastZ = tpGuardAnchorZ = player.z; tpGuardAnchorAt = now;
+      return;
+    }
+    const dx = player.x - tpGuardLastX, dz = player.z - tpGuardLastZ;
+    const distance = Math.sqrt(dx * dx + dz * dz);
+    const from = {x: tpGuardLastX, y: tpGuardLastY, z: tpGuardLastZ};
+    const to = {x: player.x, y: player.y, z: player.z};
+    tpGuardLastX = player.x; tpGuardLastY = player.y; tpGuardLastZ = player.z;
+    if (distance >= TP_GUARD_THRESHOLD) {
+      tpGuardTrigger(from, to, Math.round(distance * 10) / 10, "jump");
+    } else if (now - tpGuardAnchorAt >= TP_GUARD_SUSTAINED_MS) {
+      // A long catch-up (for example the chunkbench sprint-fly leg) is a stream of ordinary
+      // frames, not one jump, but it unloads and loads the same way. Arm on sustained speed.
+      const ax = player.x - tpGuardAnchorX, az = player.z - tpGuardAnchorZ;
+      const span = Math.sqrt(ax * ax + az * az), seconds = (now - tpGuardAnchorAt) / 1000;
+      if (span >= TP_GUARD_THRESHOLD && span / seconds >= TP_GUARD_SUSTAINED_BLOCKS_PER_SECOND) {
+        tpGuardTrigger({x: tpGuardAnchorX, y: player.y, z: tpGuardAnchorZ}, to, Math.round(span * 10) / 10, "sustained");
+      }
+      tpGuardAnchorX = player.x; tpGuardAnchorZ = player.z; tpGuardAnchorAt = now;
+    }
+  }
+  function tpGuardInstall() {
+    if (global.__gaiusTpGuard) return;
+    const state = global.__gaiusTpGuard = {
+      mode: tpGuardMode, enabled: true,
+      rdThreshold: TP_GUARD_RD_THRESHOLD, renderDistance: tpGuardRenderDistance,
+      threshold: TP_GUARD_THRESHOLD, windowMs: TP_GUARD_WINDOW_MS,
+      active: false, activeUntil: 0, activations: 0, triggers: [], lastTriggerAt: -1e9, last: null,
+      timer: null, restoreTimer: null,
+    };
+    tpGuardLastX = tpGuardLastY = tpGuardLastZ = tpGuardAnchorX = tpGuardAnchorZ = null;
+    tpGuardAnchorAt = 0;
+    state.timer = global.setInterval(tpGuardSample, 100);
+    global.__gaiusTpGuardNow = function (source) {
+      if (!state.enabled) return false;
+      const player = global.__gaiusMinecraftState && global.__gaiusMinecraftState.player;
+      const to = player ? {x: player.x, y: player.y, z: player.z} : null;
+      tpGuardTrigger(state.last, to, null, source || "manual");
+      return true;
+    };
+  }
+  function tpGuardUninstall() {
+    const state = global.__gaiusTpGuard;
+    if (!state) return;
+    if (state.timer !== null) {
+      try { global.clearInterval(state.timer); } catch (_) { /* advisory */ }
+      state.timer = null;
+    }
+    if (state.restoreTimer !== null) {
+      try { global.clearTimeout(state.restoreTimer); } catch (_) { /* advisory */ }
+      state.restoreTimer = null;
+    }
+    state.active = false;
+    state.activeUntil = 0;
+    tpGuardSetSchedulerBudget(false);
+    tpGuardLastX = tpGuardLastY = tpGuardLastZ = tpGuardAnchorX = tpGuardAnchorZ = null;
+    tpGuardAnchorAt = 0;
+    delete global.__gaiusTpGuard;
+    delete global.__gaiusTpGuardNow;
+  }
+  function updateTpGuardForRenderDistance(distance) {
+    const parsed = Number(distance);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      tpGuardRenderDistance = Math.floor(parsed);
+    }
+    const desired = tpGuardMode === "on"
+      || (tpGuardMode === "auto"
+        && Number.isFinite(tpGuardRenderDistance)
+        && tpGuardRenderDistance >= TP_GUARD_RD_THRESHOLD);
+    if (desired) {
+      if (!global.__gaiusTpGuard) tpGuardInstall();
+    } else if (global.__gaiusTpGuard) {
+      tpGuardUninstall();
+    }
+    return desired;
+  }
+  if (tpGuardMode === "on") updateTpGuardForRenderDistance(null);
+
   // Motion prediction input: the client publishes the player in __gaiusMinecraftState.
   function startViewerFeed() {
     if (viewerTimer !== null) return;
@@ -2335,6 +2615,9 @@
       if (!player || !state.level || state.at === lastAt) return;
       lastAt = state.at;
       const distance = state.clientDistance && state.clientDistance.effectiveRenderDistance;
+      if (typeof distance === "number" && distance > 0 && distance !== rd32MemCapState.renderDistance) {
+        applyRd32MemCap(distance);
+      }
       runtime.setViewer({
         x: player.x, y: player.y, z: player.z, yaw: player.yaw, t: state.at,
         viewDistance: typeof distance === "number" ? distance : undefined,
@@ -2396,6 +2679,29 @@
     }
     const host = worldgenHostMode();
     if (host) config.host = host;
+    // Pass the resolved FEATURES switch through to the server Worker because it cannot read
+    // window.location. Profiles with "featuresKernelDefault": true enable FEATURES by default
+    // (with ?gaiusFeaturesKernel=0 as rollback); other supported profiles require ?gaiusFeaturesKernel=1.
+    const featuresParam = params.get("gaiusFeaturesKernel");
+    const featuresEnabled = global.__gaiusFeaturesKernelSupported === true
+      && (featuresParam !== null
+        ? ON_VALUE.test(featuresParam)
+        : global.__gaiusFeaturesKernelDefault === true);
+    if (featuresEnabled) {
+      config.featuresSupported = true;
+      config.featuresEnabled = true;
+      config.featuresSemanticsCode = global.__gaiusFeatureSemanticsCode;
+      if (params.get("verify") === "1") {
+        config.featuresVerify = true;
+        if (params.get("verifySync") === "1") config.featuresVerifySync = true;
+      }
+      if (params.get("featuresEagerInit") === "1") config.featuresEagerInit = true;
+      const deferTicksParam = params.get("featuresDeferTicks");
+      if (deferTicksParam !== null && /^\d+$/.test(deferTicksParam)) {
+        const deferTicks = Number(deferTicksParam);
+        if (deferTicks >= 0 && deferTicks <= 600) config.featuresDeferTicks = deferTicks;
+      }
+    }
     // ?worldgenConcurrentYield=legacy|window: the integrated server's worldgen yield policy for
     // threads that run while another one is suspended in a scheduler yield
     // (BrowserWorldgenScheduler reads __gaiusWorldgenKernelConfig.concurrentYield).
@@ -2583,6 +2889,40 @@
       // The parked server Worker reports what its data pack prewarm did and whether the world
       // load used it (BrowserWorldLoadPrewarm, BrowserWorldLoadCache); keep it with the boot events.
       if (message && (message.type === "prewarm" || message.type === "start") &&
+          !this.__gaiusFeaturesTelemetryHook && typeof this.addEventListener === "function") {
+        this.__gaiusFeaturesTelemetryHook = true;
+        this.addEventListener("message", (event) => {
+          const data = event && event.data;
+          if (!data || data.type !== "features-telemetry") return;
+          const historyLimit = 60;
+          const store = global.__gaiusServerTickTelemetry && typeof global.__gaiusServerTickTelemetry === "object"
+            && Array.isArray(global.__gaiusServerTickTelemetry.history)
+            ? global.__gaiusServerTickTelemetry
+            : (global.__gaiusServerTickTelemetry = {latest: null, history: []});
+          const entry = {
+            timestamp: Number(data.timestamp) || Date.now(),
+            receivedAt: Date.now(),
+            workerId: data.workerId || null,
+            worldId: data.worldId || null,
+            seed: data.seed == null ? "" : String(data.seed),
+            phase: data.phase == null ? null : data.phase,
+            runtimeError: data.runtimeError == null ? null : data.runtimeError,
+            enabled: data.enabled === true,
+            features: data.features && typeof data.features === "object" ? Object.assign({}, data.features) : null,
+            featuresVerify: data.featuresVerify && typeof data.featuresVerify === "object"
+              ? Object.assign({}, data.featuresVerify) : {enabled: false, error: ""},
+            hostFallbacks: data.hostFallbacks && typeof data.hostFallbacks === "object"
+              ? Object.assign({}, data.hostFallbacks) : {},
+            reentrant: Number(data.reentrant) || 0,
+          };
+          store.latest = entry;
+          store.history.push(entry);
+          if (store.history.length > historyLimit) {
+            store.history.splice(0, store.history.length - historyLimit);
+          }
+        });
+      }
+      if (message && (message.type === "prewarm" || message.type === "start") &&
           !this.__gaiusWorldLoadHook && typeof this.addEventListener === "function") {
         this.__gaiusWorldLoadHook = true;
         this.addEventListener("message", (event) => {
@@ -2631,7 +2971,22 @@
         // bytes, absent (or =0) is the vanilla wait until the next tick.
         const wakeParam = params.get("gaiusServerWake");
         if (wakeParam !== null && ON_VALUE.test(wakeParam)) args[0].gaiusServerWake = true;
+        if (message.type === "start") {
+          activeServerWorker = this;
+          const capActive = applyRd32MemCap(message.renderDistance);
+          if (capActive) args[0].rd32MemCap = true;
+        }
         result = nativePostMessage.apply(this, args);
+      } else if (message && message.type === "distances") {
+        const prevCap = rd32MemCapState.active;
+        const capActive = applyRd32MemCap(message.renderDistance);
+        if (capActive || prevCap !== capActive) {
+          const args = Array.prototype.slice.call(arguments);
+          args[0] = Object.assign({}, message, {rd32MemCap: capActive});
+          result = nativePostMessage.apply(this, args);
+        } else {
+          result = nativePostMessage.apply(this, arguments);
+        }
       } else {
         result = nativePostMessage.apply(this, arguments);
       }
@@ -2972,6 +3327,7 @@
         parkMain: requestParkedMain(worker),
         // The parked Main may also decode the default data pack ahead of the click.
         prewarmWorld: srvInitMode(),
+        featuresPrewarm: serverWorldgenConfig().featuresEnabled === true,
       });
       record("singleplayer-worker-idle-prewarm", worker.__gaiusParkRequested ? "parked-main" : "runtime");
     } catch (error) {
@@ -3047,9 +3403,12 @@
     // available only after the body bootstrap has decoded it. Give the module cache one more
     // chance before the distribution-form early return.
     prewarmServerWasm();
+    const warmKernelNames = serverWorldgenConfig().featuresEnabled === true
+      ? ["mesher", "light", "worldgen"]
+      : ["mesher", "light"];
     const warmKernels = !connectionIsConstrained() && params.get("gaiusPrefetch") !== "0"
       && global.__gaiusKernels && typeof global.__gaiusKernels.warm === "function"
-      ? global.__gaiusKernels.warm(["mesher", "light"])
+      ? global.__gaiusKernels.warm(warmKernelNames)
       : Promise.resolve([]);
     createIdleSingleplayerWorker();
     // Nothing to warm from disk: a file:// page cannot fetch its siblings (design D13).
@@ -3162,7 +3521,11 @@
       } else if (existing.__gaiusPrewarmPosted && !existing.__gaiusParkRequested &&
           existing.__gaiusAdopted !== true && requestParkedMain(existing)) {
         try {
-          existing.postMessage({type: "park-main", prewarmWorld: srvInitMode()});
+          existing.postMessage({
+            type: "park-main",
+            prewarmWorld: srvInitMode(),
+            featuresPrewarm: serverWorldgenConfig().featuresEnabled === true,
+          });
           record("singleplayer-worker-idle-prewarm", "parked-main");
         } catch (_) {
           // The start path dispatches Main itself.
@@ -3604,6 +3967,10 @@
     global.addEventListener("pagehide", function () {
       try { stopSoundTitlePoll("pagehide"); } catch (_) {}
       try { if (global.__gaiusHeapGuard && global.__gaiusHeapGuard.stop) global.__gaiusHeapGuard.stop(); } catch (_) {}
+      try {
+        if (global.__gaiusTpGuard && global.__gaiusTpGuard.timer) global.clearInterval(global.__gaiusTpGuard.timer);
+        if (global.__gaiusTpGuard && global.__gaiusTpGuard.restoreTimer) global.clearTimeout(global.__gaiusTpGuard.restoreTimer);
+      } catch (_) {}
       try { global.__gaiusTerminateBootPreloads("pagehide"); } catch (_) {}
       try { global.__gaiusTerminateGraphics("pagehide"); } catch (_) {}
       try { global.__gaiusTerminateKernels("pagehide"); } catch (_) {}

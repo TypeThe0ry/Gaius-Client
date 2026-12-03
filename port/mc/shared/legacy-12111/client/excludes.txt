@@ -3,4 +3,4 @@
 # density graph mapper of the modern router runtime.  The compat copies of the other canonical
 # overrides are in java/ here.
 dev/gaius/browser/BrowserDeviceTracker.java
-net/minecraft/client/resources/model/sprite/TextureSlots.java
+? net/minecraft/client/resources/model/sprite/TextureSlots.java

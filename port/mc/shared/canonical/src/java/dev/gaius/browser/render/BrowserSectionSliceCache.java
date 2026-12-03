@@ -37,6 +37,14 @@ public final class BrowserSectionSliceCache {
     }
 
     /**
+     * Identity token of the current allocation state of all uber buffers: unchanged token means no
+     * allocationMap put, remove or clear happened since it was read, so every slice is unchanged.
+     */
+    public static Object generation() {
+        return generation;
+    }
+
+    /**
      * The slice {@code dispatcher.getRenderSectionSlice(mesh, layer)} returns now, from
      * {@code entry} (the mesh's own memo) when it is still current.
      */

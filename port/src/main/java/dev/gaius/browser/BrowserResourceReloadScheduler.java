@@ -63,8 +63,12 @@ public final class BrowserResourceReloadScheduler {
         HostLoop.startThread(BrowserResourceReloadScheduler::runAfterYield);
     }
 
+    private static boolean isWorkerRuntime() {
+        return JsBatch.enabled() ? JsBatch.isWorkerRuntime() : isWorkerRuntimeJs();
+    }
+
     @JSBody(script = "return typeof WorkerGlobalScope !== 'undefined' && globalThis instanceof WorkerGlobalScope;")
-    private static native boolean isWorkerRuntime();
+    private static native boolean isWorkerRuntimeJs();
 
     private static void runAfterYield() {
         long startedAt = System.nanoTime();

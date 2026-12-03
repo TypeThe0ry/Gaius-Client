@@ -53,8 +53,13 @@ def content_difference(left: Path, right: Path) -> dict:
             offset += len(a)
 
 
-def compare(roots: list[Path]) -> dict:
-    inventories = [artifacts(root) for root in roots]
+def compare(roots: list[Path], portable: str | None = None) -> dict:
+    if portable is None:
+        inventories = [artifacts(root) for root in roots]
+    else:
+        if not portable.startswith("Gaius-") or not portable.endswith(".html") or Path(portable).name != portable:
+            raise ValueError("expected a portable HTML filename in the form Gaius-<version>.html")
+        inventories = [{portable: root / portable} for root in roots]
     hashes = [{name: digest(path) for name, path in files.items()} for files in inventories]
     names = sorted(set().union(*(files.keys() for files in inventories)))
     differences = []
@@ -76,11 +81,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("roots", type=Path, nargs="+", help="Patcher output directories")
     parser.add_argument("--output", type=Path, required=True, help="JSON comparison evidence")
+    parser.add_argument("--portable", help="compare a named portable HTML in each release package")
     args = parser.parse_args()
     if len(args.roots) < 2:
         parser.error("at least two output directories are required")
     try:
-        result = compare(args.roots)
+        result = compare(args.roots, args.portable)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     args.output.write_text(json.dumps(result, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")

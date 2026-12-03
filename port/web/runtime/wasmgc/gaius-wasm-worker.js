@@ -77,7 +77,7 @@
       "setBindGroupStaged", "setScissor", "draw", "drawIndexed", "drawIndexedWithOffsets",
       "drawIndexedIndirect", "gpuIndirectDrawIndexed", "gpuIndirectDrawIndexedSource",
       "drawIndexedIndirectWithOffsets", "drawWithOffsets", "submit",
-      "closeFence", "blitToSurface", "present"
+      "closeFence", "blitToSurface", "present", "execBatch", "bindBatchStatus"
     ].forEach(function (name) { forward(name, undefined); });
     ["regionArenaEnabled", "gpuIndirectRequested", "gpuIndirectHiZRequested", "gpuIndirectEncodeFrustum", "gpuIndirectEncodeHiZ", "gpuIndirectEncodeHiZLive",
       "gpuIndirectDrawIndexedRanges", "gpuIndirectParityReadbackLive"]

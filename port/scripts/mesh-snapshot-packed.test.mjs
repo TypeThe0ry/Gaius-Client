@@ -55,7 +55,6 @@ test("snapshot switch is opt-in and rd32snap can select either path", () => {
   const launcher = readFileSync(new URL("../web/launcher/index.template.html", import.meta.url), "utf8");
   const profile262 = JSON.parse(readFileSync(new URL("../versions/26.2.json", import.meta.url), "utf8"));
   const profile263 = JSON.parse(readFileSync(new URL("../versions/26.3.json", import.meta.url), "utf8"));
-  assert.match(bridge, /private static final boolean FAST_SNAPSHOT_ENABLED = fastSnapshotEnabledJs\(MeshProfile\.PROFILE == 2\)/u);
   assert.match(bridge, /return FAST_SNAPSHOT_ENABLED;/u);
   assert.match(bridge, /__gaiusLauncherFlags[\s\S]{0,120}meshSnapshotFast/u);
   assert.doesNotMatch(bridge, /URLSearchParams/u);
@@ -75,7 +74,31 @@ test("snapshot switch is opt-in and rd32snap can select either path", () => {
   assert.match(snapshot, /return legacyCaptured;/u);
   assert.equal(profile263.kernelSemantics.code, 2);
   assert.notEqual(profile262.kernelSemantics.code, 2);
-  assert.match(bridge, /fastSnapshotEnabledJs\(MeshProfile\.PROFILE == 2\)/u);
+  // Execute the Java annotation bodies as TeaVM does, with the staged table and launcher flags.
+  function jsBody(name, args, globals) {
+    const match = bridge.match(new RegExp(`@JSBody\\([^@]*?script = ([^@]*?)\\)\\s*private static native boolean ${name}\\(`, "u"));
+    assert.ok(match, name);
+    const body = JSON.parse(`[${match[1].match(/"(?:[^"\\]|\\.)*"/gu).join(",")}]`).join("");
+    return vm.runInNewContext(`(function(rd32Profile) {${body}})(argument)`, {...globals, argument: args});
+  }
+  const fields = {
+    FAST_SNAPSHOT: ["fastSnapshotEnabledJs", (p, f) => p ? f.meshSnapshotFast : f.meshSnapshotFastLegacy],
+    SNAPSHOT_CHECK: ["snapshotCheckEnabledJs", (p, f) => p && f.meshSnapshotCheck],
+    SNAPSHOT_TIMING: ["snapshotTimingEnabledJs", (p, f) => p && f.meshSnapshotTrace],
+  };
+  assert.match(bridge, /RD32_PROFILE = rd32ProfileJs\(\)/u);
+  for (const [field, [helper, oldValue]] of Object.entries(fields)) {
+    assert.ok(bridge.includes(`${field}_ENABLED = ${helper}(RD32_PROFILE)`));
+    for (const profile of [profile262, profile263]) {
+      for (let flags = 0; flags < 16; flags++) {
+        const values = Object.fromEntries(["meshSnapshotFast", "meshSnapshotFastLegacy", "meshSnapshotCheck",
+          "meshSnapshotTrace"].map((key, bit) => [key, Boolean(flags & (1 << bit))]));
+        const globals = {__gaiusKernelSemantics: {profile: profile.id}, __gaiusLauncherFlags: values};
+        const actual = jsBody(helper, jsBody("rd32ProfileJs", undefined, globals), globals);
+        assert.equal(actual, oldValue(profile.kernelSemantics.code === 2, values), `${profile.id} ${field} ${flags}`);
+      }
+    }
+  }
   assert.match(bridge, /rd32Profile \? flags\.meshSnapshotFast === true[\s\S]*flags\.meshSnapshotFastLegacy === true/u);
   assert.match(snapshot, /fast && MeshProfile\.PROFILE != 2\s+&& capturePackedStates/u);
   assert.match(launcher, /chunkPipelineBatching,/u);

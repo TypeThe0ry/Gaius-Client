@@ -4434,11 +4434,14 @@ public final class RenderPatches {
 
     /** Keep the occlusion graph advancing while browser camera/frustum state is captured. */
     public static void patchSectionOcclusionGraphBrowserMovementRefresh(
-            String jar, Path output) throws IOException {
+            String jar, Path output, boolean skipBacktrackingLookups) throws IOException {
         String owner = "net/minecraft/client/renderer/SectionOcclusionGraph";
         ClassNode node = read(jar, owner + ".class");
         patchSectionOcclusionGraphBrowserSectionBoundaryCache(node);
         patchSectionOcclusionGraphBrowserFaceConnectivityCache(node);
+        if (skipBacktrackingLookups) {
+            SectionOcclusionLookupPatch.hoistBacktrackGuard(node);
+        }
         MethodNode update = find(node, "update",
                 "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;"
                         + "ILnet/minecraft/client/renderer/state/level/ChunkLoadingRenderState;)V");

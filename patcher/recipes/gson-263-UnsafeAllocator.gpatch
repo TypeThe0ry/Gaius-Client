@@ -1,0 +1,48 @@
+gaius-source-patch 2
+base 5f203fb37866caf26a27a3d562c9baf73dcb04bad5a2fd6d0ad34d1fc29c951a
+result b37c2e2bfbd02e207d01de63bd791cc48efc0849a2ee939216d45271c0ae7c7b
+@@ 0 0
++/*
++ * Copyright (C) 2012 Google Inc.
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Derived from Gson's UnsafeAllocator.
++ * Modified for Gaius: instantiate through a no-argument constructor in the browser.
++ */
+=1 1
+@@ 2 4
++import java.lang.reflect.Constructor;
+@@ 7 0
++/**
++ * Browser-safe UnsafeAllocator. The JDK ObjectStreamClass/ObjectInputStream
++ * paths do not exist in TeaVM, so instances are created through a no-argument
++ * constructor when one exists. Classes without one fail fast with a clear
++ * message instead of linking against missing JDK types.
++ */
+@@ 10 1
++    public UnsafeAllocator() {
+=17 1
+=1 1
++    public abstract <T> T newInstance(Class<T> c) throws Exception;
+@@ 13 3
++        int modifiers = c.getModifiers();
++        if (java.lang.reflect.Modifier.isInterface(modifiers)) {
++            throw new UnsupportedOperationException("Interface can't be instantiated: " + c);
+=16 1
++        if (java.lang.reflect.Modifier.isAbstract(modifiers)) {
++            throw new UnsupportedOperationException("Abstract class can't be instantiated: " + c);
+@@ 20 52
+~26 8
+~27 12
++            @SuppressWarnings("unchecked")
+~28 12
++                assertInstantiable(c);
++                Constructor<T> constructor = c.getDeclaredConstructor();
++                constructor.setAccessible(true);
++                return constructor.newInstance();
+=70 1
+~32 8
+=17 1
+=1 1
++    static void access$000(Class<?> c) {
++        assertInstantiable(c);

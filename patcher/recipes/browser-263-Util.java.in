@@ -1,0 +1,53 @@
+/*
+ * SLF4J ABI, MIT license.
+ * Gaius browser diagnostics.
+ */
+package org.slf4j.helpers;
+
+/**
+ * Report through the console streams supplied by the browser runtime.
+ *
+ * Property access may be restricted. Caller lookup is unavailable when the
+ * logging facade runs without a JVM security manager.
+ */
+public final class Util {
+
+    private Util() {
+    }
+
+    @safeGetSystemProperty(String key)@ {
+        if (key == null) {
+            throw new IllegalArgumentException("null input");
+        }
+        String value = null;
+        try {
+            value = System.getProperty(key);
+        } catch (SecurityException denied) {
+            // Restricted runtime, use the default.
+        }
+        return value;
+    }
+
+    @safeGetBooleanSystemProperty(String key)@ {
+        String value = safeGetSystemProperty(key);
+        if (value == null) {
+            return false;
+        }
+        return value.equalsIgnoreCase("true");
+    }
+
+    @getCallingClass()@ {
+        return null;
+    }
+
+    @report(String message, Throwable error)@ {
+        System.err.println(message);
+        if (error != null) {
+            error.printStackTrace();
+        }
+    }
+
+    @report(String message)@ {
+        System.err.println("SLF4J: " + message);
+    }
+}

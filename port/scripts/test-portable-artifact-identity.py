@@ -28,13 +28,14 @@ assert SPEC is not None and SPEC.loader is not None
 PORTABLE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PORTABLE)
 
-QUICK_CHECK_SCRIPT = Path(__file__).parent / "legacy" / "quick-check.py"
-QUICK_CHECK_SPEC = importlib.util.spec_from_file_location(
-    "quick_check", QUICK_CHECK_SCRIPT
-)
-assert QUICK_CHECK_SPEC is not None and QUICK_CHECK_SPEC.loader is not None
-QUICK_CHECK = importlib.util.module_from_spec(QUICK_CHECK_SPEC)
-QUICK_CHECK_SPEC.loader.exec_module(QUICK_CHECK)
+if sys.argv[1:] != ["--emitted-shader-fixture"]:
+    QUICK_CHECK_SCRIPT = Path(__file__).parent / "legacy" / "quick-check.py"
+    QUICK_CHECK_SPEC = importlib.util.spec_from_file_location(
+        "quick_check", QUICK_CHECK_SCRIPT
+    )
+    assert QUICK_CHECK_SPEC is not None and QUICK_CHECK_SPEC.loader is not None
+    QUICK_CHECK = importlib.util.module_from_spec(QUICK_CHECK_SPEC)
+    QUICK_CHECK_SPEC.loader.exec_module(QUICK_CHECK)
 
 
 @contextlib.contextmanager
@@ -1871,14 +1872,18 @@ const untouched = (parts, name) => parts.get(name).every((element) => element.te
 
 def emitted_shader_fixture() -> str:
     """A real portable page with controlled factories and valid tiny compiler Wasm modules."""
+    helper = SCRIPT.parents[2] / "patcher/tools/lock_shader_toolchain.py"
+    spec = importlib.util.spec_from_file_location("shader_lock", helper)
+    shader_lock = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(shader_lock)
+    loader = shader_lock.loader_bytes()
     fixture = PortableArtifactIdentityTest()
     with hermetic_gaius_environment(), tempfile.TemporaryDirectory() as directory:
         root, dist, output = fixture.make_fixture(directory, boot=True)
         wasm_dist = fixture.make_wasm_dist(directory)
         (wasm_dist / "index.html").write_text("<!doctype html>\n")
         fixture.add_shader_toolchain(root, wasm_dist)
-        (wasm_dist / PORTABLE.SHADER_TOOLCHAIN_LOADER).write_bytes(
-            (SCRIPT.parent.parent / "wasm/shader-toolchain/loader/gaius-shader-toolchain.js").read_bytes())
+        (wasm_dist / PORTABLE.SHADER_TOOLCHAIN_LOADER).write_bytes(loader)
         for key, name, _mime in PORTABLE.SHADER_TOOLCHAIN_MODULES:
             if key.endswith("Wasm"):
                 (wasm_dist / name).write_bytes(b"\0asm\1\0\0\0")

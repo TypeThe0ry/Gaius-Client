@@ -47,7 +47,7 @@
   // a flood of P0 mesh work cannot hold server light and near worldgen past their timeouts. The
   // runtime rescores queued jobs about once a second.
   const STARVATION_MS = 2000;
-  const WORLDGEN_PRIORITY_KINDS = new Set(["biomes", "terrain", "surface"]);
+  const WORLDGEN_PRIORITY_KINDS = new Set(["biomes", "terrain", "surface", "features"]);
 
   const clamp = (value, low, high) => (value < low ? low : (value > high ? high : value));
   const finite = (value) => typeof value === "number" && value === value && value !== Infinity && value !== -Infinity;

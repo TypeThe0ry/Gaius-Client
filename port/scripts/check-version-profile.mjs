@@ -303,6 +303,19 @@ function validateSeamsAndKernelSemantics(profile) {
     if (!Number.isInteger(semantics.irVersion) || semantics.irVersion < 1 || semantics.irVersion > 0xffff) {
         fail(`profile ${id}.kernelSemantics.irVersion must be an integer 1..65535`);
     }
+    const featureSemantics = profile.featureSemantics;
+    if (featureSemantics !== undefined) {
+        if (featureSemantics === null || typeof featureSemantics !== "object" || Array.isArray(featureSemantics)) {
+            fail(`profile ${id}.featureSemantics must be an object`);
+        }
+        if (!Number.isInteger(featureSemantics.code) || featureSemantics.code < 0 || featureSemantics.code > 255) {
+            fail(`profile ${id}.featureSemantics.code must be an integer 0..255`);
+        }
+        if (!Number.isInteger(featureSemantics.irVersion) || featureSemantics.irVersion < 1 ||
+                featureSemantics.irVersion > 0xffff) {
+            fail(`profile ${id}.featureSemantics.irVersion must be an integer 1..65535`);
+        }
+    }
 }
 
 function validatePatchSet(profile) {

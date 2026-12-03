@@ -171,7 +171,9 @@ def build_env(out: Path, profile: str, role: str, target: str) -> dict:
                GAIUS_TEA_OPTIMIZATION_LEVEL="ADVANCED", GAIUS_ASSERTIONS_REMOVED="true",
                GAIUS_SOURCE_MAPS="false", GAIUS_DEBUG_INFO="true" if target == "wasmgc" else "false",
                GAIUS_MINIFYING="false" if target == "wasmgc" else "true",
-               GAIUS_WASM_DEBUG_INFO_LOCATION="EXTERNAL", GAIUS_SHORT_FILE_NAMES="true",
+               GAIUS_WASM_DEBUG_INFO_LOCATION="EXTERNAL",
+               # The published 26.3 WasmGC client and worker used the full debug file names.
+               GAIUS_SHORT_FILE_NAMES="false" if (profile, target) == ("26.3", "wasmgc") else "true",
                GAIUS_TEAVM_STRIP_TELEMETRY="true", GAIUS_TEAVM_CLIENT_STRIP_TELEMETRY="true",
                GAIUS_TEAVM_WORKER_STRIP_TELEMETRY="true")
     return env

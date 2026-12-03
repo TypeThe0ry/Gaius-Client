@@ -5,7 +5,7 @@ import {join, resolve} from "node:path";
 import {fileURLToPath} from "node:url";
 import {tmpdir} from "node:os";
 import {computeLock, diffLocks, enableTable, evaluateProfile, inspectMethods, loadManifest,
-    reviewedTable, serialize, sha256} from "./kernelmirror.mjs";
+    reviewedTable, serialize, sha256, inspectClasses, profileKernels} from "./kernelmirror.mjs";
 
 const directory = resolve(process.env.KERNELMIRROR_TEST_DIR ?? join(tmpdir(), "gaius-kernelmirror-test"));
 mkdirSync(directory, {recursive: true});
@@ -42,6 +42,13 @@ function hashes(label, text, debug) {
 }
 const lookup = (values, name) => [...values.values()].find((value) => value.name === name).targetHash;
 const original = hashes("original", source("zero"), "-g:none");
+const enumerated = inspectClasses(join(directory, "original/fixture.jar"), ["MirrorFixture"], javaHome);
+assert.ok(enumerated.some((method) => method.name === "<init>"));
+assert.ok(enumerated.some((method) => method.name.startsWith("lambda$")));
+for (const method of original.values()) {
+    assert.equal(enumerated.find((candidate) => candidate.name === method.name
+        && candidate.descriptor === method.descriptor).targetHash, method.targetHash);
+}
 const debug = hashes("debug", "\n\n" + source("zero"), "-g");
 assert.equal(lookup(original, "sample"), lookup(debug, "sample"));
 assert.equal(lookup(original, "lambda"), lookup(debug, "lambda"));
@@ -90,6 +97,9 @@ assert.equal(enableTable(profile, {kernels}, text + "\n", baseline).kernels.nois
 assert.equal(enableTable({id: "new-profile"}, {kernels}, text, baseline).kernels.noise.enabled, false);
 assert.equal(enableTable(profile, {kernels}, text, null, "Missing jar").kernels.noise.enabled, false);
 const oreKernels = [...kernels, {name: "ore", dependencies: ["worldgen"], mirrorsVanilla: true, rationale: "test"}];
+const scoped = {name: "features", profiles: ["26.3"], dependencies: ["worldgen"], mirrorsVanilla: true, rationale: "test"};
+assert.deepEqual(profileKernels({kernels: [...kernels, scoped]}, {id: "26.2"}), kernels);
+assert.deepEqual(profileKernels({kernels: [...kernels, scoped]}, {id: "26.3"}), [...kernels, scoped]);
 const oreMethod = {...method, kernel: "ore"};
 const oreLock = {...baseline, kernels: oreKernels, methods: [...baseline.methods, oreMethod]};
 const oreText = serialize(oreLock);

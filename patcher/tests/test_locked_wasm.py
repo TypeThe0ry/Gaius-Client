@@ -39,7 +39,12 @@ class LockedWasmTest(unittest.TestCase):
         self.script("pinned tools/clang", '''
             if [[ "$1" == --version ]]; then echo "clang version 21.1.8 (test)"; exit; fi
             [[ "$1" == --no-default-config && "$2" == --no-wasm-opt ]]
-            [[ "$3" == "-fuse-ld=$GAIUS_WASM_LD" && "$4" == -Wl,--keep-section=target_features ]]
+            [[ "$3" == "-fuse-ld=$GAIUS_WASM_LD" ]]
+            if [[ "$GAIUS_VERSION_PROFILE_PATH" == versions/26.3.json ]]; then
+                for arg do [[ "$arg" != -Wl,--keep-section=target_features ]]; done
+            else
+                [[ "$4" == -Wl,--keep-section=target_features ]]
+            fi
             "$GAIUS_WASM_LD" "$@"
         ''')
         self.script("pinned tools/wasm-ld", '''

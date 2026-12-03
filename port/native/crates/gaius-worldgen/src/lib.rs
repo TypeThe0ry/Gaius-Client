@@ -37,6 +37,7 @@ pub mod chunk;
 pub mod climate;
 pub mod df32;
 pub mod df64;
+pub mod features;
 pub mod generator;
 pub mod ir;
 pub mod java;

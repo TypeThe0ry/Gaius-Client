@@ -12,12 +12,9 @@ computer, from your own copy of the game. It is compatible with Java Edition
 
 ## Public source snapshot
 
-The public tree cannot build the game on its own. All three overlay profiles
-need the omitted light and Unihex bridge generators in addition to the official
-game files. The [local overlay recipe](recipes/README.md#local-bridge-generation)
-describes how maintainers who already have the matching source inputs generate
-the bridges locally. This snapshot supports source inspection and standalone
-checks.
+The light and Unihex bridges are generated locally from the verified game
+files. The public source snapshot alone does not include those files. A build
+is release-equivalent only after its portable HTML passes the byte comparison.
 
 ## What the patcher does
 
@@ -140,6 +137,22 @@ the game. Use it yourself, on your own computer or your own local network.
 want to play, each of them runs the patcher with their own copy of the game.
 
 ## Usage
+
+On Linux x86-64, `selfbuild.sh` provisions the locked build tools and Rust
+dependencies in a new output directory, then starts the strict local build.
+Use JDK 21 to bootstrap the pinned JDK 25 when building 26.2 or 26.3. Both the tool cache and build outputs are local to this invocation.
+
+```sh
+bash patcher/selfbuild.sh 26.3 --minecraft-dir "$HOME/.minecraft" \
+    --out "$HOME/gaius-26.3-build" --accept-terms
+```
+
+The online stage retrieves the official relay registry at the URL pinned in
+`patcher/toolchain.lock` and checks its SHA-256. A digest mismatch stops the
+build. Use `--relay-nodes FILE` to supply your own registry unchanged, or
+`--no-relay-nodes` to build without built-in relays. A network failure also
+selects the empty registry with a warning. The offline stage rechecks the local
+input; `relay-input.json` in the output directory records its source and digest.
 
 You need Java 25 (Java 21 is enough for 1.21.11). Install and start each
 version you want (1.21.11, 26.2 or 26.3) once in the official launcher, so

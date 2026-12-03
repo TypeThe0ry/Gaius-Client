@@ -1,86 +1,54 @@
 import assert from "node:assert/strict";
 import {spawnSync} from "node:child_process";
-import {mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync} from "node:fs";
+import {createHash} from "node:crypto";
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
 import vm from "node:vm";
 import test from "node:test";
-import {decodeClientboundLoginDistances, loadMinecraftProfiles, MINECRAFT_PROFILES,
-    resolveMinecraftProfile} from "./dist/protocol.js";
 import {LOGIN_LAYOUT_VERSION, RELAY_KEYS, validateProtocolTable} from "./dist/protocol-schema.js";
 import {canonicalJson, loadVersionProfiles, parseOptions, runGenerator, serializeTable,
     tableFromReport} from "./scripts/gen-protocol-ids.mjs";
 import {encodeVarInt} from "../../packages/protocol/dist/varint.js";
 import {encodeString} from "../../packages/protocol/dist/binary.js";
+import {fixtureReport, loadFixtureRuntime, profiles, tableFor,
+    writeFixtureRepository} from "./test-fixtures/synthetic-protocols.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const baseline = JSON.parse(readFileSync(new URL("./test-fixtures/protocol-tables.json", import.meta.url), "utf8"));
-const profiles = loadVersionProfiles(root);
 const scratchRoot = process.env.GAIUS_PROTOGEN_TEST_OUT || tmpdir();
 mkdirSync(scratchRoot, {recursive: true});
-const tableFor = profile => JSON.parse(readFileSync(new URL(
-    "./protocols/" + profile.protocolVersion + ".json", import.meta.url), "utf8"));
-const scratch = () => mkdtempSync(join(scratchRoot, "protocol-unit-"));
+const testDirectory = mkdtempSync(join(scratchRoot, "protocol-unit-"));
+test.after(() => rmSync(testDirectory, {recursive: true, force: true}));
+const scratch = () => mkdtempSync(join(testDirectory, "case-"));
+const fixtureDirectory = writeFixtureRepository(scratch());
+const {decodeClientboundLoginDistances, loadMinecraftProfiles, MINECRAFT_PROFILES,
+    resolveMinecraftProfile} = await loadFixtureRuntime(fixtureDirectory);
 
-function fixtureReport(contract) {
-    const report = {};
-    for (const [state, keys] of Object.entries(RELAY_KEYS)) {
-        for (const [key, [phase, direction, identifier]] of Object.entries(keys)) {
-            report[phase] ??= {};
-            report[phase][direction] ??= {};
-            report[phase][direction][identifier] = {protocol_id: contract[state][key]};
-        }
-    }
-    return report;
-}
-
-for (const contract of baseline) {
-    test(contract.name + " report table equals the independent pre-migration relay baseline", () => {
-        const profile = profiles.find(candidate => candidate.protocolVersion === contract.protocolVersion);
-        assert.ok(profile);
+for (const profile of profiles) {
+    test(profile.id + " synthetic report IDs and canonical bytes roundtrip through the runtime", () => {
         const table = tableFor(profile);
         const runtime = resolveMinecraftProfile(profile.protocolVersion);
-        assert.equal(table.name, contract.name);
-        assert.equal(table.loginLayoutVersion, LOGIN_LAYOUT_VERSION);
-        assert.equal(runtime.name, contract.name);
-        assert.equal(runtime.loginLayoutVersion, profile.relayProtocol.loginLayoutVersion);
-        for (const state of Object.keys(RELAY_KEYS)) {
-            assert.deepEqual(table[state], contract[state]);
-            assert.deepEqual(runtime[state], contract[state]);
+        const report = fixtureReport(profile);
+        assert.equal(runtime.name, profile.id);
+        assert.equal(runtime.loginLayoutVersion, LOGIN_LAYOUT_VERSION);
+        for (const [state, keys] of Object.entries(RELAY_KEYS)) {
+            for (const [key, [phase, direction, identifier]] of Object.entries(keys)) {
+                assert.equal(runtime[state][key], report[phase][direction][identifier].protocol_id);
+            }
             assert.ok(Object.isFrozen(runtime[state]));
         }
         assert.ok(Object.isFrozen(runtime));
-        assert.equal(readFileSync(new URL("./protocols/" + profile.protocolVersion + ".json", import.meta.url), "utf8"),
+        assert.equal(readFileSync(join(fixtureDirectory, `${profile.protocolVersion}.json`), "utf8"),
             serializeTable(table));
-        const source = table.source;
-        if (source.kind === "vanilla-server-reports") assert.equal(source.serverSha1, profile.official.serverSha1);
-        else {
-            assert.equal(source.kind, "vanilla-client-reports");
-            assert.equal(source.clientSha1, profile.official.clientSha1);
-            assert.equal(source.expectedServerSha1, profile.official.serverSha1);
-        }
     });
 }
-
-test("1.21.11 server-report provenance preserves the audited packet hash and wire ids", () => {
-  const profile = profiles.find(candidate => candidate.clientDistribution === "obfuscated-with-mappings");
-    const table = tableFor(profile);
-    assert.deepEqual(table.source, {
-        kind: "vanilla-server-reports",
-        serverSha1: profile.official.serverSha1,
-        packetsSha256: "602f772e07ed74266ad3f38161c0702224f362936d193b48c4295a6d15116479",
-    });
-    const contract = baseline.find(candidate => candidate.protocolVersion === 774);
-    for (const state of Object.keys(RELAY_KEYS)) assert.deepEqual(table[state], contract[state]);
-});
 
 test("every manifest protocol has a table, and reports are order-independent and fail closed", () => {
     assert.deepEqual(MINECRAFT_PROFILES.map(profile => profile.protocolVersion),
         profiles.map(profile => profile.protocolVersion).sort((left, right) => left - right));
-    const contract = baseline[0];
-    const profile = profiles.find(candidate => candidate.protocolVersion === contract.protocolVersion);
-    const report = fixtureReport(contract);
+    const [profile] = profiles;
+    const report = fixtureReport(profile);
     const table = tableFromReport(profile, report, profile.official.serverSha1);
     const reordered = Object.fromEntries(Object.entries(report).reverse());
     assert.deepEqual(tableFromReport(profile, reordered, profile.official.serverSha1), table);
@@ -142,12 +110,7 @@ test("a newly supplied compatible protocol works without a relay code change", (
 
 function isolatedRepository() {
     const directory = scratch();
-    mkdirSync(join(directory, "port", "versions"), {recursive: true});
-    mkdirSync(join(directory, "apps", "bridge", "protocols"), {recursive: true});
-    for (const profile of profiles) {
-        writeFileSync(join(directory, "port", "versions", profile.id + ".json"), JSON.stringify(profile));
-        writeFileSync(join(directory, "apps", "bridge", "protocols", profile.protocolVersion + ".json"), serializeTable(tableFor(profile)));
-    }
+    writeFixtureRepository(directory);
     return directory;
 }
 
@@ -199,9 +162,32 @@ test("CI rejects orphaned table files even when all jars are absent", () => {
     assert.throws(() => runGenerator(["--all", "--check", "--skip-missing", "--out", scratch()], directory), /file set drifted/);
 });
 
+test("local-only generation refuses existing output and leaves no partial tables on missing input", () => {
+    const directory = isolatedRepository();
+    const tables = join(directory, "apps", "bridge", "protocols");
+    const table = join(tables, `${profiles[0].protocolVersion}.json`);
+    const before = readFileSync(table);
+    const lock = Object.fromEntries(profiles.map(({protocolVersion}) => {
+        const bytes = readFileSync(join(tables, `${protocolVersion}.json`));
+        return [`apps/bridge/protocols/${protocolVersion}.json`, createHash("sha256").update(bytes).digest("hex")];
+    }));
+    const existing = scratch();
+    const args = ["--all", "--local", "--server-root", join(directory, "absent"), "--out"];
+    assert.throws(() => runGenerator([...args, existing], directory), /output already exists/);
+    const destination = join(scratch(), "protocols");
+    mkdirSync(join(directory, "patcher"));
+    const lockPath = join(directory, "patcher", "local-metadata.lock");
+    writeFileSync(lockPath, "{}");
+    assert.throws(() => runGenerator([...args, destination], directory), /file set disagrees/);
+    writeFileSync(lockPath, JSON.stringify(lock));
+    assert.throws(() => runGenerator([...args, destination], directory), /Local server jar unavailable/);
+    assert.equal(existsSync(destination), false);
+    assert.deepEqual(readFileSync(table), before);
+});
+
 test("CLI rejects ambiguous, unsafe and misspelled requests", () => {
     for (const args of [[], ["--all"], ["--all", "--profile", "x", "--out", "x"],
-        ["--all", "--skip-missing", "--out", "x"], ["--all", "--all", "--out", "x"],
+        ["--all", "--skip-missing", "--out", "x"], ["--all", "--local", "--check", "--out", "x"], ["--all", "--all", "--out", "x"],
         ["--all", "--server-jar", "x", "--out", "x"], ["--profile", "../x", "--out", "x"],
         ["--all", "--client-work", "x", "--out", "x"], ["--all", "--unknown", "x"]]) {
         assert.throws(() => parseOptions(args));

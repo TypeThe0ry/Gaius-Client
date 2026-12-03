@@ -7,6 +7,9 @@
 #       What vanilla references in the JDK and in each native library;
 #       --write (re)writes port/mc/profiles/<profile>/usage.lock, --check compares with it
 #       (exit 1 and a +/- list when vanilla changed).
+#       --work-root DIR reads DIR/<profile> instead of port/work/<profile>.
+#       --exclude-library COORDINATE (repeatable) omits an optional artifact from the scan.
+#       GAIUS_LOCAL_METADATA_DIR redirects --write/--check to the same logical path in that root.
 #   bash port/tools/extrefs/extrefs.sh jdk <profile> [--target js|wasmgc] [--patched JAR] [--strict]
 #           [--classlib ROOT]...
 #       The JDK members and classes of the usage that TeaVM's class library, as Gaius extends it,
@@ -15,7 +18,7 @@
 #       overlay, port/overrides/jdk/<release <= javaVersion>, the port/src substitutes and
 #       TeaVMClasslibPatcher; about half a minute). --patched marks gaps whose call sites the
 #       patched client jar (overlays: client-named-<profile>-gaius.jar) no longer has; known
-#       gaps come from port/scripts/link-gap/known-<profile>.json. --strict exits 1 on any other gap.
+#       gaps come from the profile’s reviewed link-gap policy. --strict exits 1 on any other gap.
 #   bash port/tools/extrefs/extrefs.sh apilock <profile> [--check|--write [--overlays DIR]...]
 #       The api.lock of every port/overrides/libraries/<library>/src/versions/<range> whose library
 #       the profile ships: --check compares the profile's library jar with the lock (exit 1 when the
@@ -75,7 +78,7 @@ extrefs() {
   "$java" -classpath "$asm" "$(native_path "$tool")" "$@"
 }
 
-# profile_init PROFILE: PROFILE_JSON JAVA_RELEASE WORK CLIENT LIBRARIES (TSV of coordinate and jar).
+# profile_init PROFILE [WORK_ROOT [EXCLUDED_COORDINATE...]]: initialize the client and library TSV.
 profile_init() {
   profile="$1"
   profile_json="$root/port/versions/$profile.json"
@@ -84,7 +87,8 @@ profile_init() {
     exit 2
   fi
   java_release="$(jq -er '.javaVersion' "$profile_json" | tr -d '\r')"
-  work="$root/port/work/$profile"
+  work="${2:-$root/port/work}/$profile"
+  local excluded=("${@:3}")
   client="$work/client-named.jar"
   if [[ ! -f "$client" || ! -f "$work/version.json" ]]; then
     echo "Missing $client or $work/version.json: run fetch-version.sh and remap-client.sh for $profile" >&2
@@ -92,10 +96,13 @@ profile_init() {
   fi
   libraries="$scratch/libraries-$profile.tsv"
   : >"$libraries"
-  local coordinate path
+  local coordinate path omitted
   # Every library artifact of version.json except the natives-* classifier jars.
   while IFS=$'\t' read -r coordinate path; do
     [[ -z "$coordinate" ]] && continue
+    for omitted in "${excluded[@]}"; do
+      [[ "$coordinate" == "$omitted" ]] && continue 2
+    done
     if [[ -f "$work/libraries/$path" ]]; then
       printf '%s\t%s\n' "$coordinate" "$(native_path "$work/libraries/$path")" >>"$libraries"
     fi
@@ -106,22 +113,34 @@ profile_init() {
 }
 
 usage_lock() {
-  printf '%s\n' "$root/port/mc/profiles/$1/usage.lock"
+  printf '%s\n' "${GAIUS_LOCAL_METADATA_DIR:-$root}/port/mc/profiles/$1/usage.lock"
 }
 
 command_usage() {
-  profile_init "$1"
+  local requested_profile="$1" mode="" work_root="$root/port/work" excluded=()
   shift
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --write|--check|--print)
+        [[ -z "$mode" ]] || { echo "Choose one usage mode" >&2; exit 2; }
+        mode="$1"; shift ;;
+      --work-root|--exclude-library)
+        [[ -n "${2:-}" && "$2" != --* ]] || { echo "$1 requires a value" >&2; exit 2; }
+        if [[ "$1" == --work-root ]]; then work_root="$2"; else excluded+=("$2"); fi
+        shift 2 ;;
+      *) echo "Unknown usage option $1" >&2; exit 2 ;;
+    esac
+  done
+  profile_init "$requested_profile" "$work_root" "${excluded[@]}"
   local lock
   lock="$(usage_lock "$profile")"
   local arguments=(usage --profile "$profile" --release "$java_release" --client "$(native_path "$client")"
     --libraries "$(native_path "$libraries")")
-  case "${1:-}" in
+  case "$mode" in
     --write) arguments+=(--write "$(native_path "$lock")") ;;
     --check) arguments+=(--check "$(native_path "$lock")") ;;
     --print) arguments+=(--print) ;;
     "") ;;
-    *) echo "Unknown usage option $1" >&2; exit 2 ;;
   esac
   extrefs "${arguments[@]}"
 }
@@ -204,9 +223,13 @@ command_jdk() {
   done
   local release_list
   release_list="$(printf '%s\n' "${releases[@]}" | sort -n -u | awk -v max="$java_release" '$1 <= max' | paste -sd, -)"
+  local known="$root/port/scripts/link-gap/known-$profile.json"
+  if [[ "$profile" == 26.3 ]]; then
+    known="$root/port/scripts/link-gap/known-$profile.sha256"
+  fi
   local arguments=(jdk --profile "$profile" --release "$java_release" --releases "$release_list"
     --target "$target" --client "$(native_path "$client")" --libraries "$(native_path "$libraries")"
-    --known "$(native_path "$root/port/scripts/link-gap/known-$profile.json")")
+    --known "$(native_path "$known")")
   for file in "${classlib[@]}"; do
     arguments+=(--classlib "$(native_path "$file")")
   done
@@ -302,7 +325,7 @@ command_check() {
 }
 
 case "${1:-}" in
-  usage) shift; [[ "$#" -ge 1 ]] || { echo "usage: extrefs.sh usage <profile> [--write|--check|--print]" >&2; exit 2; }
+  usage) shift; [[ "$#" -ge 1 ]] || { echo "usage: extrefs.sh usage <profile> [--write|--check|--print] [--work-root DIR] [--exclude-library COORDINATE]..." >&2; exit 2; }
     command_usage "$@" ;;
   jdk) shift; [[ "$#" -ge 1 ]] || { echo "usage: extrefs.sh jdk <profile> [options]" >&2; exit 2; }
     command_jdk "$@" ;;
@@ -310,7 +333,7 @@ case "${1:-}" in
     command_apilock "$@" ;;
   check) shift; command_check "$@" ;;
   *)
-    sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

@@ -1,24 +1,27 @@
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
-import {mkdirSync, mkdtempSync, readFileSync, writeFileSync} from "node:fs";
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
 import vm from "node:vm";
 import test from "node:test";
 import {parseConnectRequest} from "./dist/policy.js";
-import {MINECRAFT_PROFILES, resolveMinecraftProfile} from "./dist/protocol.js";
 import {LOGIN_LAYOUT_VERSION, RELAY_KEYS} from "./dist/protocol-schema.js";
 import {createSessionProtocolDeclaration, MAXIMUM_CONNECT_CONTROL_BYTES, MAXIMUM_SESSION_PROTOCOL_BYTES,
     parseSessionProtocolDeclaration, sessionProtocolAcknowledgement} from "./dist/session-protocol.js";
-import {loadVersionProfiles} from "./scripts/gen-protocol-ids.mjs";
+import {loadFixtureRuntime, profiles, tableFor, writeFixtureRepository} from "./test-fixtures/synthetic-protocols.mjs";
 import {buildRelayProtocolDeclaration, relayProtocolScript, stageRelayProtocol} from "../../port/scripts/build-relay-protocol.mjs";
 import {encodeVarInt} from "../../packages/protocol/dist/varint.js";
 import {encodeString} from "../../packages/protocol/dist/binary.js";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const profiles = loadVersionProfiles(root);
-const table = JSON.parse(readFileSync(new URL("./protocols/" + profiles[0].protocolVersion + ".json", import.meta.url), "utf8"));
+const scratchRoot = process.env.GAIUS_PROTOGEN_TEST_OUT || tmpdir();
+mkdirSync(scratchRoot, {recursive: true});
+const fixtureRoot = mkdtempSync(join(scratchRoot, "session-protocol-"));
+test.after(() => rmSync(fixtureRoot, {recursive: true, force: true}));
+const {MINECRAFT_PROFILES, resolveMinecraftProfile} = await loadFixtureRuntime(writeFixtureRepository(fixtureRoot));
+const table = tableFor(profiles[0]);
 const declaration = createSessionProtocolDeclaration(table);
 const control = protocolTable => JSON.stringify({type: "connect", host: "example.invalid", port: 25565,
     ...(protocolTable === undefined ? {} : {protocolTable})});
@@ -26,12 +29,10 @@ const hash = text => createHash("sha256").update(text, "utf8").digest("hex");
 const signedText = text => ({formatVersion: 1, sha256: hash(text), table: text});
 const signed = value => signedText(JSON.stringify(value));
 const clone = () => JSON.parse(JSON.stringify(table));
-const scratchRoot = process.env.GAIUS_PROTOGEN_TEST_OUT || tmpdir();
-mkdirSync(scratchRoot, {recursive: true});
 
 for (const profile of profiles) {
     test(profile.id + " build-time table roundtrips through the real connect parser", () => {
-        const built = buildRelayProtocolDeclaration(root, profile.id);
+        const built = buildRelayProtocolDeclaration(fixtureRoot, profile.id);
         const parsed = parseConnectRequest(control(built));
         assert.equal(parsed.protocolTable.profile.protocolVersion, profile.protocolVersion);
         assert.equal(parsed.protocolTable.sha256, hash(built.table));
@@ -45,7 +46,7 @@ for (const profile of profiles) {
 
 test("report provenance rejects coercible non-string digests", () => {
     for (const profile of profiles) {
-        const original = JSON.parse(buildRelayProtocolDeclaration(root, profile.id).table);
+        const original = JSON.parse(buildRelayProtocolDeclaration(fixtureRoot, profile.id).table);
         for (const field of Object.keys(original.source)) {
             const malformed = JSON.parse(JSON.stringify(original));
             malformed.source[field] = [original.source[field]];
@@ -176,8 +177,8 @@ test("a declaration overrides a bundled table only in its own session", () => {
 });
 
 test("build staging is deterministic, profile-bound and safe inside an inline script", () => {
-    const directory = mkdtempSync(join(scratchRoot, "session-build-"));
-    const built = stageRelayProtocol(root, profiles[0].id, directory);
+    const directory = mkdtempSync(join(fixtureRoot, "session-build-"));
+    const built = stageRelayProtocol(fixtureRoot, profiles[0].id, directory);
     assert.deepEqual(built, declaration);
     const script = readFileSync(join(directory, "relay-protocol.js"), "utf8");
     assert.equal(script, relayProtocolScript(built));
@@ -192,7 +193,7 @@ test("build staging is deterministic, profile-bound and safe inside an inline sc
     const escapedContext = vm.createContext({});
     vm.runInContext(escaped, escapedContext);
     assert.equal(JSON.parse(escapedContext.__gaiusRelayProtocolDeclaration.table).name, hostile.name);
-    assert.throws(() => buildRelayProtocolDeclaration(root, "missing-profile"), /Unknown profile/);
+    assert.throws(() => buildRelayProtocolDeclaration(fixtureRoot, "missing-profile"), /Unknown profile/);
     mkdirSync(join(directory, "port", "versions"), {recursive: true});
     mkdirSync(join(directory, "apps", "bridge", "protocols"), {recursive: true});
     writeFileSync(join(directory, "port", "versions", profiles[0].id + ".json"), JSON.stringify(profiles[0]));

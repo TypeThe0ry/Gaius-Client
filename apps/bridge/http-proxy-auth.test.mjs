@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import {createServer} from "node:http";
 import {spawn} from "node:child_process";
+import {mkdtempSync, rmSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
 import {fileURLToPath} from "node:url";
+import {writeFixtureRepository} from "./test-fixtures/synthetic-protocols.mjs";
 
 const listen = (server, host = "127.0.0.1") => new Promise(resolve => {
     server.listen(0, host, () => resolve(server.address().port));
@@ -16,10 +20,13 @@ const upstreamPort = await listen(upstream);
 const reservation = createServer();
 const bridgePort = await listen(reservation);
 await new Promise(resolve => reservation.close(resolve));
+const fixtureRoot = mkdtempSync(join(tmpdir(), "bridge-proxy-auth-"));
+const protocolDirectory = writeFixtureRepository(fixtureRoot);
 const bridge = spawn(process.execPath, ["dist/main.js"], {cwd: fileURLToPath(new URL(".", import.meta.url)), env: {
     ...process.env, NODE_ENV: "test", GAIUS_BRIDGE_HOST: "127.0.0.1", GAIUS_BRIDGE_PORT: String(bridgePort),
     GAIUS_ALLOWED_ORIGINS: "http://127.0.0.1:5173", GAIUS_ALLOWED_RESOURCE_PACK_HOSTS: "127.0.0.1",
     GAIUS_ALLOW_PRIVATE_TARGETS: "1", GAIUS_BRIDGE_TOKEN: "bridge-secret",
+    GAIUS_BRIDGE_PROTOCOL_DIRECTORY: protocolDirectory,
 }, stdio: ["ignore", "pipe", "pipe"]});
 let output = "";
 bridge.stdout.on("data", chunk => { output += chunk; });
@@ -73,4 +80,5 @@ try {
     await waitForExit(bridge);
     upstream.closeAllConnections();
     await new Promise(resolve => upstream.close(resolve));
+    rmSync(fixtureRoot, {recursive: true, force: true});
 }

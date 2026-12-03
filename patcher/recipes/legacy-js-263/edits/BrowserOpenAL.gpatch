@@ -1,0 +1,30 @@
+gaius-source-patch 2
+base 4f53d3a93e62815e3b45a6840c95f2f84ff04e99f77cabf4be814832d93e1acc
+result 5b1c62ef5182b8829e639fd71d2ac08302f618ecbe6aca0c72af29ed464f86d9
+@@ 709 10
+@@ 854 1
++        init();
+@@ 926 1
++        init();
+@@ 931 1
++        init();
+@@ 1024 1
++        init();
+@@ 1213 1
++        init();
+@@ 1218 1
++        init();
+@@ 1223 1
++        init();
+@@ 1351 1
++        init();
+@@ 1681 1
++        init();
+@@ 1700 1
++        init();
+@@ 1741 1
++        init();
+@@ 1768 1
++        init();
+@@ 1789 1
++        init();

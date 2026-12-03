@@ -9,8 +9,10 @@
 // fallback and the dev, portable and file modes; the WasmGC capability gate, the file:// payload
 // scripts and ?serverRuntime=wasm.
 
-import {RENDERPEARL_PROFILE} from "./verification-profiles.mjs";
+import {RENDERPEARL_PROFILE, VERSION_PROFILES} from "./verification-profiles.mjs";
 import assert from "node:assert/strict";
+import {execFileSync} from "node:child_process";
+import {fileURLToPath} from "node:url";
 import {readFile} from "node:fs/promises";
 import vm from "node:vm";
 import {gzipSync} from "node:zlib";
@@ -996,6 +998,103 @@ check("the kernel port carries the server Worker's scripts and the page switches
   const onChannel = startWorker(on);
   assert.deepEqual(plain(on.posted[1].message.lightKernel), {enabled: true});
   closePorts(on, onChannel);
+});
+
+check("FEATURES profile capability gates the page and server Worker with default-on for 26.3 and rollback switch", async () => {
+  const postprocess = fileURLToPath(new URL("./postprocess-index-html.py", import.meta.url));
+  const rendered = JSON.parse(execFileSync("python3", ["-B", "-c", `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("postprocess", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+print(json.dumps([module.patch_early_profile_id("<head></head>", p) for p in json.loads(sys.stdin.read())]))
+`, postprocess], {input: JSON.stringify(VERSION_PROFILES), encoding: "utf8"}));
+  const facadeSource = await readFile(new URL("../web/kernels/worldgen-kernel.js", import.meta.url), "utf8");
+  const workerBootstrap = await readFile(new URL("../web/singleplayer/server-worker-bootstrap.js", import.meta.url), "utf8");
+  const loadHostScripts = workerBootstrap.slice(workerBootstrap.indexOf("function loadKernelHostScripts(message) {"),
+    workerBootstrap.indexOf("function defaultKernelHostScripts() {"));
+  assert.deepEqual(VERSION_PROFILES.filter((profile) => profile.featuresKernelSupported === true)
+    .map((profile) => profile.id), [RENDERPEARL_PROFILE.id]);
+  assert.deepEqual(VERSION_PROFILES.filter((profile) => profile.featuresKernelDefault === true)
+    .map((profile) => profile.id), [RENDERPEARL_PROFILE.id]);
+  for (let i = 0; i < VERSION_PROFILES.length; i++) {
+    const profile = VERSION_PROFILES[i];
+    const early = {window: {}};
+    const injected = /<script[^>]*>([\s\S]*?)<\/script>/.exec(rendered[i]);
+    assert.ok(injected, "postprocessing emits the early profile script");
+    vm.runInNewContext(injected[1], early);
+    assert.equal(early.window.__gaiusFeaturesKernelSupported, profile.featuresKernelSupported === true);
+    assert.equal(early.window.__gaiusFeaturesKernelDefault, profile.featuresKernelDefault === true);
+    const code = profile.featureSemantics?.code ?? -1;
+    assert.equal(early.window.__gaiusFeatureSemanticsCode, code);
+    for (const search of ["", "?verify=0", "?verify=1", "?gaiusFeaturesKernel=0",
+      "?gaiusFeaturesKernel=0&verify=1", "?gaiusFeaturesKernel=1", "?gaiusFeaturesKernel=1&verify=0",
+      "?gaiusFeaturesKernel=1&verify=1"]) {
+      const supported = profile.featuresKernelSupported === true;
+      const defaultOn = profile.featuresKernelDefault === true;
+      const query = new URLSearchParams(search);
+      const param = query.get("gaiusFeaturesKernel");
+      const enabled = supported && (param !== null ? param === "1" : defaultOn);
+      const site = Object.assign({}, WORLDGEN_SITE, {profile: profile.id});
+      const page = createPage({site, search, globals: early.window});
+      const channel = startWorker(page);
+      try {
+        const config = plain(page.posted[1].message.worldgenKernel);
+        const expected = early.window.__gaiusWorldgenKernelDefault === false ? {enabled: false} : {};
+        if (enabled) Object.assign(expected, {featuresSupported: true, featuresEnabled: true,
+          featuresSemanticsCode: code});
+        if (enabled && query.get("verify") === "1") expected.featuresVerify = true;
+        assert.deepEqual(config, expected, "only supported enabled profiles add FEATURES config");
+        const worker = vm.createContext({
+          URLSearchParams,
+          __gaiusProfileId: profile.id,
+          location: {search: ""},
+          GaiusKernelMirror: {enabled: () => true},
+          GaiusWorldgenJob: {generator: () => ({})},
+          loadedKernelHostScripts: new Set(),
+          importWorkerFile: () => true,
+        });
+        worker.root = worker;
+        vm.runInContext(loadHostScripts, worker);
+        worker.loadKernelHostScripts(page.posted[1].message);
+        assert.deepEqual(plain(worker.__gaiusWorldgenKernelConfig), config, "the actual Worker loader preserves FEATURES capability");
+        vm.runInContext(facadeSource, worker);
+        assert.equal(worker.GaiusWorldgenKernel.featuresEnabled(), enabled);
+        assert.equal(worker.GaiusWorldgenKernel.registerFeatures(0, new Uint8Array([1])), enabled);
+        if (!supported) {
+          worker.__gaiusWorldgenKernelConfig.featuresEnabled = true;
+          worker.location.search = "?gaiusFeaturesKernel=1";
+          assert.equal(worker.GaiusWorldgenKernel.featuresEnabled(), false, "an unsupported Worker ignores a raw opt-in");
+          const declined = [];
+          worker.GaiusWorldgenKernel.submitFeatures(0, new Uint8Array([1]), 0,
+            () => assert.fail("an unsupported Worker must not return a feature result"),
+            (reason) => declined.push(reason));
+          assert.match(declined[0], /features kernel is disabled/);
+        } else if (search === "") {
+          // Verify worldgen-kernel.js direct default fallback and ?gaiusFeaturesKernel=0 rollback.
+          const direct = vm.createContext({
+            URLSearchParams,
+            __gaiusProfileId: profile.id,
+            __gaiusFeaturesKernelSupported: true,
+            __gaiusFeaturesKernelDefault: true,
+            __gaiusWorldgenKernelConfig: {},
+            location: {search: ""},
+            GaiusKernelMirror: {enabled: () => true},
+            GaiusWorldgenJob: {generator: () => ({})},
+          });
+          vm.runInContext(facadeSource, direct);
+          assert.equal(direct.GaiusWorldgenKernel.featuresEnabled(), true, "direct default-on enables FEATURES without query");
+          direct.location.search = "?gaiusFeaturesKernel=0";
+          assert.equal(direct.GaiusWorldgenKernel.featuresEnabled(), false, "direct ?gaiusFeaturesKernel=0 disables FEATURES");
+          direct.location.search = "";
+          direct.__gaiusWorldgenKernelConfig.featuresEnabled = false;
+          assert.equal(direct.GaiusWorldgenKernel.featuresEnabled(), false, "explicit config.featuresEnabled=false disables FEATURES");
+        }
+      } finally {
+        closePorts(page, channel);
+      }
+    }
+  }
 });
 
 check("dev, portable and file pages hand the server Worker what they can", async () => {
@@ -2004,6 +2103,7 @@ const SMOKE_ALLOWLIST = new Set([
   "an open world never triggers the world-selection warm-up",
   "start path awaits the idle bootstrap delivery instead of re-sending it",
   "the kernel port carries the server Worker's scripts and the page switches",
+  "FEATURES profile capability gates the page and server Worker with the switch off by default",
   "?worldgenKernelHost=worker sends the port once the worldgen host configuration is known",
   "a site page names its profile for the quality layer",
   "a portable page with an embedded module selects wasm and decodes it itself",

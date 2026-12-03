@@ -22,8 +22,9 @@ Each set has up to two kinds of sources, laid over a shared root:
 ## Resolution
 
 For a profile, kind and TeaVM target: the shared root; then every selected set in manifest order,
-first dropping the relative paths its `excludes.txt` lists (each must name a file resolved so far,
-so a stale entry fails), then adding its `java/` files (a file replaces the one with the same
+first dropping the relative paths its `excludes.txt` lists. A missing path fails unless the line
+starts with `? `, which permits paths intentionally omitted from a source export. Next it adds its
+`java/` files (a file replaces the one with the same
 relative path); then the target root (`src/target-<target>/java` next to the shared root). Last,
 the `relocations.tsv` of every selected set is applied to the code of each file that set did not
 provide: `<canonical type>\t<new type>\t<reason>` moves or renames a type in imports and qualified

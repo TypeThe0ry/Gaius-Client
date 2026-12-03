@@ -36,6 +36,8 @@
     jobTimeoutMs: 0,           // > 0: a busy worker silent for this long is treated as hung
     maxRespawnStreak: 3,       // crashes in a row (no successful job between) before the pool halts
     respawnBackoffMs: 100,
+    maxPrimersPerKernel: 16,
+    maxPrimerBytes: 64 * 1024 * 1024,
   });
 
   class KernelPoolError extends Error {
@@ -329,6 +331,7 @@
       this.nextJobId = 1;
       this.nextSlotId = 1;
       this.seq = 0;
+      this.primers = new Map();
       this.sizeMode = options.size === "auto" ? "auto" : this.clampSize(options.size);
       this.reserve = Math.max(0, options.reserve | 0);
       this.crashStreak = 0;
@@ -378,6 +381,42 @@
 
     activeSlots() {
       return this.slots.filter((slot) => !slot.dead && !slot.draining);
+    }
+
+    setPrimer(primer) {
+      if (this.terminated) return false;
+      if (!primer) { this.primers.clear(); return true; }
+      const kind = String(primer.kind);
+      if (!global.GaiusKernelMirror || !global.GaiusKernelMirror.allowed(kind, null, this.options.profileId)) return false;
+      let payload;
+      try { payload = toArrayBuffer(primer.payload).slice(0); } catch (_) { return false; }
+      let key = kind;
+      if ((kind === "load_generator" || kind === "load_features") && payload.byteLength >= 40) {
+        const view = new DataView(payload);
+        if (view.getUint32(0, true) === 0x424a4b47) key += ":" + view.getUint32(16, true);
+      }
+      const version = Number.isFinite(primer.version) ? primer.version : 0;
+      const previous = this.primers.get(key);
+      if (previous && version < previous.version) return false;
+      let size = payload.byteLength;
+      for (const [entryKey, entry] of this.primers) if (entryKey !== key) size += entry.payload.byteLength;
+      if ((!previous && this.primers.size >= this.options.maxPrimersPerKernel) || size > this.options.maxPrimerBytes) return false;
+      const entry = {kind, payload, version};
+      this.primers.set(key, entry);
+      for (const slot of this.slots) if (slot.ready && !slot.dead) this.primeSlot(slot, [entry]);
+      return true;
+    }
+
+    primeSlot(slot, entries) {
+      for (const primer of entries || this.primers.values()) {
+        if (!global.GaiusKernelMirror || !global.GaiusKernelMirror.allowed(primer.kind, null, this.options.profileId)) continue;
+        const id = this.nextJobId++;
+        const payload = primer.payload.slice(0);
+        try {
+          slot.worker.postMessage({type: "job", id, kind: primer.kind, payload}, isSharedArrayBuffer(payload) ? [] : [payload]);
+          slot.primers.add(id);
+        } catch (_) { /* The ordinary job reports a missing table and can retry inline. */ }
+      }
     }
 
     // --- submission -------------------------------------------------------------------------
@@ -569,7 +608,7 @@
     spawn() {
       const slot = {
         id: this.nextSlotId++, worker: null, ready: false, draining: false, dead: false,
-        inflight: new Map(), completed: 0, watchdog: null,
+        inflight: new Map(), primers: new Set(), completed: 0, watchdog: null,
       };
       slot.worker = new global.Worker(this.workerUrl, {name: `${this.name}-${slot.id}`});
       slot.worker.onmessage = (event) => this.onMessage(slot, event.data);
@@ -608,6 +647,7 @@
       switch (message.type) {
         case "ready":
           slot.ready = true;
+          this.primeSlot(slot);
           this.schedulePump();
           return;
         case "init-error":
@@ -616,6 +656,7 @@
         case "result":
         case "error":
         case "cancelled":
+          if (slot.primers.delete(message.id)) return;
           this.finish(slot, message);
           return;
         default:
@@ -803,6 +844,7 @@
 
     terminate() {
       if (this.terminated) return;
+      this.primers.clear();
       const error = new KernelPoolError("terminated", `kernel pool ${this.name} terminated`);
       for (let entry = this.heap.takeLive(); entry; entry = this.heap.takeLive()) {
         entry.job.entry = null;

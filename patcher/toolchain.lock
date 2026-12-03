@@ -1,5 +1,21 @@
 {
   "schema": 1,
+  "relayNodes": {
+    "url": "https://gaius.fun/relay-nodes.json",
+    "sha256": "b5f62c78f8ed91a041df32b065e2765ade77d33c15c10f1c60793907912c0c18"
+  },
+  "node": {
+    "version": "24.22.2",
+    "distributions": {
+      "linux-x64": {
+        "file": "node-v24.22.2-linux-x64.tar.xz",
+        "url": "https://nodejs.org/dist/v24.22.2/node-v24.22.2-linux-x64.tar.xz",
+        "bytes": 32039312,
+        "sha256": "48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75",
+        "binarySha256": "904a6d3484241d466989f9df9ba3aab822b1496191bdb28230eb491a55c32a52"
+      }
+    }
+  },
   "jdk": {
     "version": "25.0.5+8",
     "feature": 25,
@@ -1988,6 +2004,12 @@
         "sha256": "9151f9a5b33ec36ee8778842fc56144fb0242d39cbcc42061b053b8909969bdf"
       },
       {
+        "path": "org/teavm/teavm-classlib/0.15.0/teavm-classlib-0.15.0-sources.jar",
+        "url": "https://repo.maven.apache.org/maven2/org/teavm/teavm-classlib/0.15.0/teavm-classlib-0.15.0-sources.jar",
+        "bytes": 1793455,
+        "sha256": "e3a36f2a8cbd8cc0b1b8614f845b8e4923507311006d38ca6e9681ce04632df3"
+      },
+      {
         "path": "org/teavm/teavm-classlib/0.15.0/teavm-classlib-0.15.0.jar",
         "url": "https://repo.maven.apache.org/maven2/org/teavm/teavm-classlib/0.15.0/teavm-classlib-0.15.0.jar",
         "bytes": 17718996,
@@ -2335,7 +2357,7 @@
         },
         {
           "file": "libicu74_74.2-1ubuntu3.1_amd64.deb",
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/i/icu/libicu74_74.2-1ubuntu3.1_amd64.deb",
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/main/i/icu/libicu74_74.2-1ubuntu3.1_amd64.deb",
           "bytes": 10860078,
           "sha256": "c9a70989678660eed9a1e904c74fa043da8bec8e2036856fc16e31ced79b04f8"
         }
@@ -2344,8 +2366,8 @@
     "kernel": {
       "rustc": "1.99.1",
       "cargo": "1.99.1",
-      "cargoLockSha256": "78d04d8241f105f1a7532826b1a417e5d650ba2763f45ab62c388a1483577e29",
-      "kernelMirrorSha256": "95c23973ba696e3687be24d68ba50cc8f16e19c497aa17e7ca3013dca3d26c65"
+      "cargoLockSha256": "a8eaa4eb31a270dcc36b1a07a297bdb4f82a19c3cd5581c36d3d6de694427827",
+      "kernelMirrorSha256": "8936d6b804bb7722f5d7ad210e75cbfb696f714c56a37f30a16b8d1de6c65986"
     },
     "shader": {
       "emscripten": "6.0.10",
@@ -2357,9 +2379,9 @@
         "sha256": "4fdf284544ae79aa49531d6a0b5a4485c41cf6baad8af28e358301fca91d735c"
       },
       "distribution": {
-        "status": "planned",
-        "manifestUrl": null,
-        "manifestSha256": null
+        "status": "published",
+        "archiveUrl": "https://github.com/TypeThe0ry/Gaius-Client/releases/download/toolchain-shader-emscripten-6.0.10/gaius-shader-toolchain-emscripten-6.0.10.zip",
+        "manifestSha256": "cec5548319c8388e8349e10c43def99173dabd0f22feea8eebad0ce67bd8c4eb"
       },
       "manifest": "gaius-shader-toolchain.json",
       "manifestSha256": "cec5548319c8388e8349e10c43def99173dabd0f22feea8eebad0ce67bd8c4eb",

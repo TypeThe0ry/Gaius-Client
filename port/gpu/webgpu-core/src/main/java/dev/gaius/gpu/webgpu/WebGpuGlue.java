@@ -108,6 +108,25 @@ final class WebGpuGlue {
         upload(handle, offset, view(data));
     }
 
+    static void uploadQueued(int handle, int offset, ByteBuffer data) {
+        upload(handle, offset, data);
+    }
+
+    static boolean batchFenceAvailable() {
+        return false;
+    }
+
+    static int batchGpuGeneration() {
+        return 0;
+    }
+
+    static void armFenceEpoch(int epoch) {
+    }
+
+    static int batchFenceStatus(int epoch, int expectedGeneration) {
+        return -1;
+    }
+
     @JSBody(params = { "blockSize", "dedicatedMax", "cap" },
             script = "globalThis.GaiusWebGpu.ringConfigure(blockSize, dedicatedMax, cap);")
     static native void ringConfigure(int blockSize, int dedicatedMax, int cap);

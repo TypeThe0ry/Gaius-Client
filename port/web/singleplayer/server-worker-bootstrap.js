@@ -178,6 +178,144 @@ let parkedMainDispatched = false;
 let parkedMainUnavailable = false;
 let runtimeReleaseInProgress = false;
 
+const serverHeapGuard = (() => {
+  const MB = 1048576;
+  const POLL_MS = 2000;
+  const STARTUP_SWEEP_DELAY_MS = 14000;
+  const BURST_MIN_GAP_MS = 15000;
+  const SETTLE_MIN_GAP_MS = 8000;
+  const HINT_MIN_GAP_MS = 10000;
+  const state = root.__gaiusServerHeapGuard = {
+    enabled: false,
+    collections: 0,
+    lastReason: null,
+    lastDurationMs: 0,
+    log: [],
+  };
+  let timer = 0;
+  let scheduled = 0;
+  let enabledAt = 0;
+  let lastCollectAt = -Infinity;
+  let startupSwept = false;
+  let quietTicks = 0;
+  let baseWg = 0, baseFlush = 0, baseStor = 0;
+  let prevWg = 0, prevFlush = 0, prevStor = 0;
+
+  function sample() {
+    const wg = Number(root.GaiusWorldgenKernel && typeof root.GaiusWorldgenKernel.telemetry === "function"
+      ? root.GaiusWorldgenKernel.telemetry().completed : 0) || 0;
+    const flush = Number(root.__gaiusNetworkStats && root.__gaiusNetworkStats.localFlushBytes) || 0;
+    const stor = (Number(storageStats.opfsFullWrites) || 0)
+      + (Number(storageStats.opfsPatchWrites) || 0)
+      + (Number(storageStats.cacheMisses) || 0)
+      + (Number(storageStats.cacheHits) || 0);
+    return {wg, flush, stor};
+  }
+
+  function resetBaseline(cur) {
+    baseWg = prevWg = cur.wg;
+    baseFlush = prevFlush = cur.flush;
+    baseStor = prevStor = cur.stor;
+    quietTicks = 0;
+  }
+
+  function collectAsync(reason) {
+    if (scheduled || !state.enabled || stopRequested || stopping) return false;
+    scheduled = setTimeout(() => {
+      scheduled = 0;
+      if (!state.enabled || stopRequested || stopping) return;
+      const started = monotonicMillis();
+      try {
+        // Trigger V8 CollectAllAvailableGarbage on this Worker isolate alone (never stalls page frames).
+        new ArrayBuffer(Math.pow(2, 34));
+      } catch (_) { /* expected */ }
+      const durationMs = Math.max(0, Math.round(monotonicMillis() - started));
+      lastCollectAt = monotonicMillis();
+      state.collections++;
+      state.lastReason = reason;
+      state.lastDurationMs = durationMs;
+      if (state.log.length < 32) {
+        state.log.push([Date.now(), reason, durationMs]);
+      }
+      resetBaseline(sample());
+    }, 0);
+    return true;
+  }
+
+  function tick() {
+    if (!state.enabled || stopRequested || stopping) return;
+    if (!runtimeStarted) return;
+    const cur = sample();
+    const dWg = Math.max(0, cur.wg - baseWg);
+    const dFlush = Math.max(0, cur.flush - baseFlush);
+    const dStor = Math.max(0, cur.stor - baseStor);
+    const stepWg = Math.max(0, cur.wg - prevWg);
+    const stepFlush = Math.max(0, cur.flush - prevFlush);
+    const stepStor = Math.max(0, cur.stor - prevStor);
+    prevWg = cur.wg;
+    prevFlush = cur.flush;
+    prevStor = cur.stor;
+
+    const now = monotonicMillis();
+    const sinceCollect = now - lastCollectAt;
+    const isQuiet = stepFlush < MB && stepWg < 12 && stepStor < 32;
+    quietTicks = isQuiet ? quietTicks + 1 : 0;
+
+    if (!startupSwept && enabledAt > 0 && now - enabledAt >= STARTUP_SWEEP_DELAY_MS
+        && (dFlush >= 2 * MB || dStor >= 64 || dWg >= 32)) {
+      startupSwept = true;
+      collectAsync("startup-sweep");
+      return;
+    }
+    if (sinceCollect >= BURST_MIN_GAP_MS
+        && (dWg >= 200 || dFlush >= 12 * MB || dStor >= 256)) {
+      startupSwept = true;
+      collectAsync("burst-sweep");
+      return;
+    }
+    if (quietTicks >= 2 && sinceCollect >= SETTLE_MIN_GAP_MS
+        && (dWg >= 64 || dFlush >= 4 * MB || dStor >= 64)) {
+      startupSwept = true;
+      collectAsync("post-burst-settle");
+    }
+  }
+
+  return {
+    setEnabled(enabled) {
+      const next = enabled === true;
+      root.__gaiusRd32MemCap = next;
+      state.enabled = next;
+      if (next) {
+        if (!timer) {
+          enabledAt = monotonicMillis();
+          startupSwept = false;
+          resetBaseline(sample());
+          timer = setInterval(tick, POLL_MS);
+        }
+      } else {
+        if (timer) { clearInterval(timer); timer = 0; }
+        if (scheduled) { clearTimeout(scheduled); scheduled = 0; }
+      }
+    },
+    hint(reason) {
+      if (!state.enabled || !runtimeStarted || stopRequested || stopping) return false;
+      const now = monotonicMillis();
+      if (now - lastCollectAt < HINT_MIN_GAP_MS) return false;
+      const cur = sample();
+      if (cur.wg - baseWg <= 0 && cur.flush - baseFlush < 512 * 1024 && cur.stor - baseStor < 16) {
+        return false;
+      }
+      startupSwept = true;
+      return collectAsync("page-hint:" + String(reason || "pressure"));
+    },
+    stop() {
+      if (timer) { clearInterval(timer); timer = 0; }
+      if (scheduled) { clearTimeout(scheduled); scheduled = 0; }
+      state.enabled = false;
+    },
+  };
+})();
+
 const gaiusPostMessage = root.postMessage.bind(root);
 root.postMessage = (message, ...transfer) => {
   const type = message && message.type;
@@ -515,6 +653,24 @@ function snapshotWorldgenTelemetry(value) {
       typeof value.dispatcher === "object") {
     snapshot.dispatcher = snapshotScalarTelemetry(value.dispatcher);
   }
+  if (value && typeof value === "object" && value.features &&
+      typeof value.features === "object") {
+    snapshot.features = snapshotScalarTelemetry(value.features);
+    for (const name of ["declinedByReason", "verifyDeclinedByReason"]) {
+      const reasons = Object.create(null);
+      const source = value.features[name];
+      if (source && typeof source === "object") {
+        for (const key of Object.keys(source).slice(0, 64)) {
+          const count = source[key];
+          const validTag = /^[A-Z][A-Z_]{0,63}$/.test(key) ||
+            (name === "declinedByReason" && key.length <= 128 &&
+              /^STRUCTURE_PIECES_UNSUPPORTED:[a-z0-9_.-]+:[a-z0-9/_.-]+$/.test(key));
+          if (validTag && Number.isSafeInteger(count) && count >= 0) reasons[key] = count;
+        }
+      }
+      snapshot.features[name] = reasons;
+    }
+  }
   return snapshot;
 }
 
@@ -612,6 +768,9 @@ function observeTelemetryMeasurement(value) {
     ? Number(previousWorldgenStats?.mobAiMaxPulses) || 0
     : 0;
   root.__gaiusWorldgenStats = {};
+  if (previousWorldgenStats?.features && typeof previousWorldgenStats.features === "object") {
+    root.__gaiusWorldgenStats.features = previousWorldgenStats.features;
+  }
   root.__gaiusServerTickTelemetry = {};
   if (previousMobAiPulses > 0) {
     root.__gaiusWorldgenStats.mobAiPulses = previousMobAiPulses;
@@ -716,6 +875,7 @@ function dispatchParkedMain(message, script) {
   // the page decides, ?gaiusSrvInit=0 turns it off.
   root.__gaiusServerPrewarmWorld = message.prewarmWorld === true ? true
     : (message.prewarmWorld === "miss" ? "miss" : false);
+  root.__gaiusFeaturesPrewarm = message.featuresPrewarm === true;
   root.__gaiusServerWorldPrewarmState = "pending";
   root.__gaiusServerWorldPrewarmMs = 0;
   root.__gaiusServerParkedState = "booting";
@@ -849,6 +1009,14 @@ root.onmessage = async (event) => {
     if (message.gaiusMobAiTelemetry === true) {
       root.__gaiusMobAiTelemetry = true;
     }
+    // Same-order worldgen experiment (BrowserGenOrder.java): the request list the server runs on its first
+    // ready tick. Default off; only a harness page sends it.
+    if (!startAccepted && typeof message.gaiusGenOrder === "string" && message.gaiusGenOrder.length <= 4194304) {
+      root.__gaiusGenOrder = message.gaiusGenOrder;
+    }
+    if (message.gaiusGenOrderRing === true) {
+      root.__gaiusGenOrderRingOn = true;
+    }
     if (message.gaiusServerTickTelemetry === true) {
       root.__gaiusServerTickTelemetryEnabled = true;
     }
@@ -883,7 +1051,11 @@ root.onmessage = async (event) => {
     if (startAccepted || !prewarmPromise) return;
     const prewarmed = await prewarmPromise;
     if (prewarmed && !prewarmRuntimeFailed && prewarmScript) {
-      dispatchParkedMain({parkMain: true, prewarmWorld: message.prewarmWorld}, prewarmScript);
+      dispatchParkedMain({
+        parkMain: true,
+        prewarmWorld: message.prewarmWorld,
+        featuresPrewarm: message.featuresPrewarm === true,
+      }, prewarmScript);
     }
     return;
   }
@@ -976,6 +1148,7 @@ root.onmessage = async (event) => {
     root.__gaiusServerInitialGameRules = message.initialGameRules || "";
     root.__gaiusServerViewDistance = clampDistance(message.renderDistance, 8);
     root.__gaiusServerSimulationDistance = clampDistance(message.simulationDistance, 6);
+    serverHeapGuard.setEnabled(message.rd32MemCap === true);
     const requestedWorldgenSlice = message.worldgenSliceMillis ??
       root.__gaiusWorldgenSliceMillis;
     root.__gaiusWorldgenSliceMillis = clampWorldgenSlice(
@@ -1876,12 +2049,19 @@ function handleControlMessage(event) {
     if (stopRequested || stopping) return;
     root.__gaiusServerViewDistance = clampDistance(message.renderDistance, 8);
     root.__gaiusServerSimulationDistance = clampDistance(message.simulationDistance, 6);
+    if (typeof message.rd32MemCap === "boolean") {
+      serverHeapGuard.setEnabled(message.rd32MemCap);
+    }
     if (typeof setIntegratedServerDistances === "function") {
       setIntegratedServerDistances(
         root.__gaiusServerViewDistance,
         root.__gaiusServerSimulationDistance,
       );
     }
+    return;
+  }
+  if (message.type === "rd32-gc-hint") {
+    if (!stopRequested && !stopping) serverHeapGuard.hint(message.reason);
     return;
   }
   if (message.type === "save-all") {
@@ -2116,6 +2296,7 @@ function stopServer() {
 async function stopServerImpl() {
   if (stopping) return false;
   stopping = true;
+  serverHeapGuard.stop();
   // Let successors wait for the final save before any asynchronous drain or flush.
   markWorldOwnerClosing();
   postMessage({type: "stopping", detail: root.__gaiusServerWorldId});
@@ -4402,6 +4583,7 @@ if (typeof root.addEventListener === "function") root.addEventListener("message"
   const message = event.data;
   if (!message || message.type !== "gaius-kernel-port" || !message.port) return;
   loadKernelHostScripts(message);
+  maybeStartFeaturesTelemetryBridge();
   if (root.__gaiusKernelClient) root.__gaiusKernelClient.close();
   const client = createKernelClient(message.port);
   root.__gaiusKernelClient = client;
@@ -4469,7 +4651,147 @@ function defaultKernelHostScripts() {
   return DEFAULT_KERNEL_HOST_SCRIPTS.map((name) => ({name, url: new URL(name, href).href}));
 }
 
+const FEATURES_TELEMETRY_INTERVAL_MS = 5000;
+const featuresTelemetryWorkerId = "srv-" + Date.now().toString(36) + "-"
+  + Math.floor(Math.random() * 0x100000000).toString(36);
+let featuresTelemetryTimer = null;
+let featuresTelemetryLastSig = "";
+let featuresReentrantConsoleHookInstalled = false;
+let featuresWorkerConsoleReentrantCount = 0;
+
+if (typeof root.addEventListener === "function") root.addEventListener("message", (event) => {
+  const message = event.data;
+  if (!message || message.type !== "features-telemetry-request") return;
+  emitFeaturesTelemetry(true);
+});
+
+function installFeaturesReentrantConsoleHook() {
+  if (featuresReentrantConsoleHookInstalled || !root.console) return;
+  featuresReentrantConsoleHookInstalled = true;
+  const checkArgs = (args) => {
+    for (let i = 0; i < args.length; i++) {
+      const text = typeof args[i] === "string"
+        ? args[i]
+        : (args[i] && typeof args[i].message === "string" ? args[i].message : "");
+      if (!text) continue;
+      const cleaned = text.replace(/(?:file:\/\/|https?:\/\/|blob:)\S+/gi, "");
+      if (/\breentrant\b/i.test(cleaned)) {
+        featuresWorkerConsoleReentrantCount++;
+        return;
+      }
+    }
+  };
+  for (const level of ["error", "warn"]) {
+    const orig = root.console[level];
+    if (typeof orig !== "function") continue;
+    root.console[level] = function (...args) {
+      try { checkArgs(args); } catch (_) {}
+      return orig.apply(this, args);
+    };
+  }
+}
+
+function buildFeaturesTelemetrySnapshot() {
+  const info = root.GaiusWasmWorker && typeof root.GaiusWasmWorker.info === "function"
+    ? root.GaiusWasmWorker.info() : null;
+  const wg = root.GaiusWorldgenKernel;
+  const kernel = wg && typeof wg.featuresTelemetry === "function"
+    ? wg.featuresTelemetry()
+    : (wg && typeof wg.telemetry === "function" ? wg.telemetry() : null);
+  const rawFeatures = root.__gaiusWorldgenStats && root.__gaiusWorldgenStats.features
+    && typeof root.__gaiusWorldgenStats.features === "object"
+    ? root.__gaiusWorldgenStats.features : null;
+  const features = rawFeatures ? Object.assign({}, rawFeatures) : null;
+  if (features && features.declines === undefined && Number.isFinite(features.declined)) {
+    features.declines = features.declined;
+  }
+  const javaReentrant = Math.max(
+    Number(root.__gaiusFeaturesReentrantCount) || 0,
+    Number(features && features.reentrant) || 0
+  );
+  const reentrant = Math.max(javaReentrant, featuresWorkerConsoleReentrantCount);
+  return {
+    type: "features-telemetry",
+    timestamp: Date.now(),
+    workerId: activeSessionId || featuresTelemetryWorkerId,
+    worldId: root.__gaiusServerWorldId || null,
+    seed: String(root.__gaiusServerSeed ?? ""),
+    phase: info && info.phase != null ? info.phase : null,
+    runtimeError: info && info.error != null ? info.error : null,
+    enabled: !!(kernel && kernel.featuresEnabled === true),
+    features,
+    featuresVerify: kernel && kernel.featuresVerify
+      ? {
+        enabled: kernel.featuresVerify.enabled === true,
+        error: kernel.featuresVerify.error || "",
+        terrainCompleted: Number(kernel.featuresVerify.terrainCompleted) || 0,
+        dispatched: Number(kernel.featuresVerify.dispatched) || 0,
+      }
+      : {enabled: false, error: ""},
+    hostFallbacks: kernel && kernel.hostFallbacks && typeof kernel.hostFallbacks === "object"
+      ? kernel.hostFallbacks : {},
+    reentrant,
+  };
+}
+
+function featuresTelemetrySignature(snap) {
+  const f = snap.features;
+  const fv = snap.featuresVerify;
+  return [
+    snap.workerId || "",
+    snap.worldId || "",
+    snap.phase || "",
+    snap.runtimeError || "",
+    snap.enabled ? 1 : 0,
+    snap.reentrant,
+    f ? f.featureGenerators : -1,
+    f ? f.dispatched : -1,
+    f ? f.installed : -1,
+    f ? f.declined : -1,
+    f ? f.verified : -1,
+    f ? f.verifyMismatches : -1,
+    f ? f.verifyDeclined : -1,
+    f ? f.errors : -1,
+    fv ? (fv.enabled ? 1 : 0) : 0,
+    fv ? fv.error : "",
+    fv ? fv.dispatched : 0,
+  ].join("|");
+}
+
+function emitFeaturesTelemetry(force) {
+  const cfg = root.__gaiusWorldgenKernelConfig;
+  if (!cfg || cfg.featuresEnabled !== true) return;
+  try {
+    const snap = buildFeaturesTelemetrySnapshot();
+    const sig = featuresTelemetrySignature(snap);
+    if (!force && sig === featuresTelemetryLastSig) return;
+    featuresTelemetryLastSig = sig;
+    postMessage(snap);
+  } catch (_) {
+    // Telemetry must never interfere with server execution.
+  }
+}
+
+function maybeStartFeaturesTelemetryBridge() {
+  const cfg = root.__gaiusWorldgenKernelConfig;
+  if (!cfg || cfg.featuresEnabled !== true) return;
+  installFeaturesReentrantConsoleHook();
+  featuresTelemetryLastSig = "";
+  emitFeaturesTelemetry(true);
+  if (featuresTelemetryTimer !== null || typeof setInterval !== "function") return;
+  featuresTelemetryTimer = setInterval(() => emitFeaturesTelemetry(false), FEATURES_TELEMETRY_INTERVAL_MS);
+}
+
+function stopFeaturesTelemetryBridge() {
+  if (featuresTelemetryTimer !== null) {
+    emitFeaturesTelemetry(true);
+    if (typeof clearInterval === "function") clearInterval(featuresTelemetryTimer);
+    featuresTelemetryTimer = null;
+  }
+}
+
 async function drainWorldgenKernel() {
+  stopFeaturesTelemetryBridge();
   const facade = root.GaiusWorldgenKernel;
   if (!facade || typeof facade.drain !== "function") return true;
   try {
@@ -4731,6 +5053,27 @@ function createKernelClient(port) {
     },
     cancel(key, kernel) {
       port.postMessage({type: "cancel", key, kernel: kernel || null});
+    },
+    setPrimer(primer, kernel) {
+      const name = kernel || (primer && root.GaiusKernelMirror && root.GaiusKernelMirror.family(String(primer.kind)));
+      if (!name) return false;
+      if (primer && (!root.GaiusKernelMirror || !root.GaiusKernelMirror.allowed(primer.kind, name))) return false;
+      try {
+        if (!primer) {
+          port.postMessage({type: "primer", kernel: name, primer: null});
+          return true;
+        }
+        const payload = primer.payload;
+        const shared = Object.prototype.toString.call(payload) === "[object SharedArrayBuffer]";
+        const buffer = payload instanceof ArrayBuffer || shared
+          ? (shared ? payload : payload.slice(0))
+          : new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength).slice().buffer;
+        const retained = {kind: String(primer.kind), payload: buffer, version: primer.version};
+        port.postMessage({type: "primer", kernel: name, primer: retained}, shared ? [] : [buffer]);
+        return true;
+      } catch (_) {
+        return false;
+      }
     },
     setViewer(viewer) {
       port.postMessage({type: "viewer", viewer});

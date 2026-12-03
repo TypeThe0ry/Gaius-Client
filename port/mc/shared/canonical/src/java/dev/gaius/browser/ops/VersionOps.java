@@ -33,4 +33,14 @@ public interface VersionOps {
      * the button spans both columns, otherwise GridLayout widens column 0 for every row.
      */
     int pauseMenuLanButtonColumns();
+
+    /**
+     * Same-order worldgen experiment (BrowserGenOrder, default off): runs the request list {@code spec} on the
+     * server thread, one blocking chunk request at a time, and publishes a dump of every requested FULL chunk.
+     * Returns false while the overworld is not ready yet (the caller asks again next tick), true when the
+     * list ran or this generation has no such experiment.
+     */
+    default boolean genOrderStart(Object server, String spec) {
+        return true;
+    }
 }

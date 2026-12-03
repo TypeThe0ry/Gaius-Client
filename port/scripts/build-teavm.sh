@@ -340,6 +340,37 @@ if [[ -n "$asset_index_id" && -f "$asset_index" ]]; then
     cp "$language_source" "$language_target"
     printf 'assets/minecraft/lang/%s.json\n' "$locale" >>"$resource_list"
   done
+  # The vanilla pack metadata is the language list LanguageManager reads before it can
+  # load options.txt lang. Filter it to the locales this pack actually carries so the
+  # in-game language screen cannot select a missing translation.
+  pack_meta_hash="$(jq -r '.objects["pack.mcmeta"].hash // ""' "$asset_index" | tr -d '\r\n')"
+  pack_meta_source="$work/assets/objects/${pack_meta_hash:0:2}/$pack_meta_hash"
+  if [[ -z "$pack_meta_hash" || ! -f "$pack_meta_source" ]] || [[ "$(gaius_sha1_file "$pack_meta_source")" != "$pack_meta_hash" ]]; then
+    if [[ -z "$pack_meta_hash" ]]; then
+      echo "Missing pack.mcmeta in the browser asset index" >&2
+      exit 1
+    fi
+    if [[ "${GAIUS_ASSETS_OFFLINE:-false}" == "true" ]]; then
+      echo "Missing or invalid offline browser asset: pack.mcmeta" >&2
+      exit 1
+    fi
+    mkdir -p "$(dirname "$pack_meta_source")"
+    pack_meta_temporary="$pack_meta_source.part"
+    gaius_mojang_curl "https://resources.download.minecraft.net/${pack_meta_hash:0:2}/$pack_meta_hash" \
+      --http1.1 --retry 5 --retry-delay 1 -o "$pack_meta_temporary"
+    if [[ "$(gaius_sha1_file "$pack_meta_temporary")" != "$pack_meta_hash" ]]; then
+      rm -f "$pack_meta_temporary"
+      echo "SHA-1 mismatch for browser asset pack.mcmeta" >&2
+      exit 1
+    fi
+    mv "$pack_meta_temporary" "$pack_meta_source"
+  fi
+  pack_meta_target="$generated_resources/pack.mcmeta"
+  mkdir -p "$(dirname "$pack_meta_target")"
+  jq --argjson locales '["en_us","zh_cn","es_es","zh_tw","zh_hk","es_mx","ja_jp","ko_kr","fr_fr","de_de","ru_ru","pt_br"]' \
+    '{language: (.language | with_entries(select(.key as $key | $locales | index($key))))}' \
+    "$pack_meta_source" >"$pack_meta_target"
+  printf 'pack.mcmeta\n' >>"$resource_list"
 else
   echo "Missing asset index; cannot stage zh_cn/es_es language files" >&2
   exit 1

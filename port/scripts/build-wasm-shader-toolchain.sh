@@ -10,7 +10,7 @@
 #
 # usage: build-wasm-shader-toolchain.sh [--work DIR] [--out DIR] [--dist DIR]
 #                                       [--emsdk DIR] [--jobs N] [--force]
-#                                       [--prebuilt DIR]
+#                                       [--prebuilt DIR | --jsdefault-26.3 LOCKED_ZIP]
 #   --work DIR   sources and build trees (default port/target/shader-toolchain).
 #                Keep it short on Windows: CMake object paths below it exceed
 #                MAX_PATH otherwise.
@@ -26,6 +26,11 @@
 #                the pinned sources and emscripten and whose files must match
 #                its sha256 values (no emsdk needed; the loader always comes
 #                from this checkout)
+#
+#   --jsdefault-26.3 LOCKED_ZIP  reproduce the shader package of the legacy 26.3
+#                jsdefault receipt. Take the loader from the published ZIP and
+#                compile the modules in a fresh directory under --work. If set,
+#                --out must name a new directory. Other profiles use the default ABI.
 #
 # Artifacts (all five are needed at runtime, see the loader):
 #   gaius-shaderc.js   gaius-shaderc.wasm   emscripten glue + module of shaderc
@@ -44,6 +49,8 @@ out=""
 dist=""
 emsdk="${GAIUS_EMSDK:-}"
 jobs=""
+jsdefault_zip=""
+loader="$toolchain_dir/loader/gaius-shader-toolchain.js"
 force=false
 prebuilt="${GAIUS_SHADER_TOOLCHAIN_PREBUILT:-}"
 while [[ $# -gt 0 ]]; do
@@ -55,12 +62,33 @@ while [[ $# -gt 0 ]]; do
     --jobs) jobs="$2"; shift 2 ;;
     --force) force=true; shift ;;
     --prebuilt) prebuilt="$2"; shift 2 ;;
+    --jsdefault-26.3) jsdefault_zip="${2:?missing locked ZIP}"; shift 2 ;;
     *)
       echo "build-wasm-shader-toolchain: unknown argument $1" >&2
       exit 2
       ;;
   esac
 done
+if [[ -n "$jsdefault_zip" ]]; then
+  if [[ -n "$prebuilt" ]]; then
+    echo "--jsdefault-26.3 requires a source build; unset GAIUS_SHADER_TOOLCHAIN_PREBUILT and omit --prebuilt" >&2
+    exit 2
+  fi
+  mkdir -p "$work"
+  work="$(cd "$work" && mktemp -d "$PWD/jsdefault-26.3.XXXXXXXX")"
+  cp -- "$jsdefault_zip" "$work/locked.zip"
+  (cd "$work" && echo '4fdf284544ae79aa49531d6a0b5a4485c41cf6baad8af28e358301fca91d735c  locked.zip' | sha256sum -c -)
+  loader="$work/gaius-shader-toolchain.js"
+  unzip -p "$work/locked.zip" gaius-shader-toolchain.js >"$loader"
+  destination="${out:-$work/out}"
+  if [[ -e "$destination" || -L "$destination" ]]; then
+    echo "--jsdefault-26.3 output already exists: $destination" >&2
+    exit 1
+  fi
+  mkdir -p "$(dirname "$destination")"
+  out="$(mktemp -d "$(dirname "$destination")/.jsdefault-26.3.XXXXXXXX")"
+  trap 'rm -rf -- "$out"' EXIT
+fi
 out="${out:-$work/out}"
 src="$work/src"
 build="$work/build"
@@ -200,6 +228,17 @@ build_modules() {
     -sALLOW_MEMORY_GROWTH=1
     "-sEXPORTED_RUNTIME_METHODS=UTF8ToString,stringToUTF8,lengthBytesUTF8,HEAPU8,HEAPU32,HEAP32,addFunction,removeFunction"
   )
+  if [[ -n "$jsdefault_zip" ]]; then
+    # Earlier shaderc builds lacked this export. The two historical Emscripten
+    # wrappers use Windows line endings, including when reproduced on Linux.
+    local index
+    for index in "${!shaderc_exports[@]}"; do
+      if [[ "${shaderc_exports[index]}" == shaderc_compile_options_set_auto_map_locations ]]; then
+        unset 'shaderc_exports[index]'
+      fi
+    done
+    common_link+=(--output-eol windows)
+  fi
   stamp_input="$(cat "$toolchain_dir/pins.env"; printf '%s\n' "build-wasm-shader-toolchain-v1" "${spvc_exports[*]}" "${shaderc_exports[*]}" "${common_link[*]}")"
   stamp="$(printf '%s' "$stamp_input" | sha256sum | cut -d' ' -f1)"
   ninja_jobs=()
@@ -313,6 +352,9 @@ use_prebuilt() {
 
 if [[ -n "$prebuilt" ]]; then
   use_prebuilt "$prebuilt"
+  if [[ ! -f "$loader" && -f "$prebuilt/gaius-shader-toolchain.js" ]]; then
+    loader="$prebuilt/gaius-shader-toolchain.js"
+  fi
 else
   build_modules
 fi
@@ -324,7 +366,7 @@ for artifact in "${module_files[@]}"; do
   fi
   cp "$module_dir/$artifact" "$out/$artifact"
 done
-cp "$toolchain_dir/loader/gaius-shader-toolchain.js" "$out/gaius-shader-toolchain.js"
+cp "$loader" "$out/gaius-shader-toolchain.js"
 
 describe() {
   local file="$out/$1"
@@ -339,7 +381,7 @@ describe() {
     "$GAIUS_ST_SHADERC_COMMIT" "$GAIUS_ST_GLSLANG_COMMIT" "$GAIUS_ST_SPIRV_TOOLS_COMMIT"
   printf '    "spirv-headers": "%s",\n    "spirv-cross": "%s"\n  },\n' \
     "$GAIUS_ST_SPIRV_HEADERS_COMMIT" "$GAIUS_ST_SPIRV_CROSS_COMMIT"
-  if [[ -n "$module_shaderc_exports" ]]; then
+  if [[ -n "$module_shaderc_exports" && -z "$jsdefault_zip" ]]; then
     printf '  "exports": {\n    "shaderc": "%s",\n    "spvc": "%s"\n  },\n' \
       "$module_shaderc_exports" "$module_spvc_exports"
   fi
@@ -350,6 +392,15 @@ describe() {
   describe gaius-spvc.js; printf ',\n'
   describe gaius-spvc.wasm; printf '\n  }\n}\n'
 } >"$out/gaius-shader-toolchain.json"
+
+if [[ -n "$jsdefault_zip" ]]; then
+  # The receipt pins this manifest, which in turn binds the five payload hashes.
+  (cd "$out" && echo '3faf4ae9eb0bf5b2d937759f89c3879e743a486cfc6bad4c625dcefecdbc4d3f  gaius-shader-toolchain.json' | sha256sum -c -)
+  mv -nT -- "$out" "$destination"
+  [[ ! -d "$out" ]] || { echo "output appeared during build: $destination" >&2; exit 1; }
+  trap - EXIT
+  out="$destination"
+fi
 
 if [[ -n "$dist" ]]; then
   mkdir -p "$dist"

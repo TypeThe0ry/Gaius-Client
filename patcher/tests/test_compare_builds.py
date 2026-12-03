@@ -62,6 +62,18 @@ class CompareBuildsTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 COMPARE.artifacts(Path(directory))
 
+    def test_portable_release_packages_compare_by_full_html_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            roots = [Path(directory) / name for name in ("private", "public")]
+            for root in roots:
+                root.mkdir()
+                (root / "Gaius-26.3.html").write_bytes(b"complete private client package")
+            self.assertTrue(COMPARE.compare(roots, "Gaius-26.3.html")["identical"])
+            (roots[1] / "Gaius-26.3.html").write_bytes(b"complete public client package")
+            self.assertFalse(COMPARE.compare(roots, "Gaius-26.3.html")["identical"])
+            with self.assertRaises(ValueError):
+                COMPARE.compare(roots, "../Gaius-26.3.html")
+
 
 if __name__ == "__main__":
     unittest.main()

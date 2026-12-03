@@ -134,6 +134,13 @@
         continue;
       }
       if (entry.kind !== "function") throw new Error(`unsupported kernel import ${entry.module}.${entry.name} (${entry.kind})`);
+      const hostMathName = entry.module === "env" && ({
+        math_sin: "sin", math_cos: "cos", math_pow: "pow", math_log: "log", math_log1p: "log1p",
+      })[entry.name];
+      if (hostMathName && typeof Math[hostMathName] === "function") {
+        space[entry.name] = Math[hostMathName].bind(Math);
+        continue;
+      }
       space[entry.name] = () => {
         throw new Error(`kernel called unsupported import ${entry.module}.${entry.name}`);
       };
@@ -295,6 +302,10 @@
   // Runs between jobs (message handlers never interleave with runJob). A trim that traps drops
   // the instance like a trapping job does.
   function trimAll() {
+    if (pool.length > 0) {
+      pool.length = 0;
+      poolBytes = 0;
+    }
     kernels.forEach((state, name) => {
       if (state.instance === null) return;
       const exports = state.instance.exports;

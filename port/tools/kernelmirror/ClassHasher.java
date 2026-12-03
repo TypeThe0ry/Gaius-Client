@@ -280,16 +280,47 @@ public final class ClassHasher {
         return result.append('"').toString();
     }
 
+    // Sorted ZIP class entry positions let the watch policy record class selections without names.
+    private static void inventory(String path, String expectedCatalog, String requests) throws Exception {
+        try (JarFile jar = new JarFile(path, false)) {
+            List<String> names = jar.stream().map(entry -> entry.getName())
+                    .filter(name -> name.endsWith(".class")).sorted().toList();
+            if (names.stream().distinct().count() != names.size()) throw new IOException("Duplicate class entry");
+            byte[] catalog = (String.join("\n", names) + "\n").getBytes(StandardCharsets.UTF_8);
+            String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(catalog));
+            if (!digest.equals(expectedCatalog)) throw new IOException("Named client class catalog SHA-256 mismatch");
+            List<String> records = new ArrayList<>();
+            for (String request : requests.lines().toList()) {
+                int index = Integer.parseInt(request);
+                if (index < 0 || index >= names.size()) throw new IOException("Class index out of range");
+                String entry = names.get(index);
+                String owner = entry.substring(0, entry.length() - ".class".length()).replace('/', '.');
+                try (var input = jar.getInputStream(jar.getJarEntry(entry))) {
+                    var methods = new ClassHasher(input.readAllBytes()).methods.stream()
+                            .map(method -> "[" + quote(method.name) + "," + quote(method.descriptor) + "]")
+                            .toList();
+                    records.add("[" + index + "," + quote(owner) + ",[" + String.join(",", methods) + "]]");
+                }
+            }
+            System.out.println("[" + String.join(",", records) + "]");
+        }
+    }
+
     public static void main(String[] arguments) throws Exception {
-        if (arguments.length != 1) throw new IllegalArgumentException("Expected one named client jar");
-        Map<String, ClassHasher> classes = new HashMap<>();
         String requests = new String(System.in.readAllBytes(), StandardCharsets.UTF_8);
+        if (arguments.length == 3 && arguments[0].equals("--inventory")) {
+            inventory(arguments[1], arguments[2], requests);
+            return;
+        }
+        boolean list = arguments.length == 2 && arguments[0].equals("--list-methods");
+        if (arguments.length != 1 && !list) throw new IllegalArgumentException("Expected [--list-methods] named-client.jar");
+        Map<String, ClassHasher> classes = new HashMap<>();
         List<String> records = new ArrayList<>();
-        try (JarFile jar = new JarFile(arguments[0], false)) {
+        try (JarFile jar = new JarFile(arguments[list ? 1 : 0], false)) {
             for (String request : requests.split("\\R")) {
                 if (request.isEmpty()) continue;
                 String[] fields = request.split("\\t", -1);
-                if (fields.length != 3) throw new IllegalArgumentException("Expected owner, name, descriptor");
+                if (fields.length != (list ? 1 : 3)) throw new IllegalArgumentException("Expected owner or owner, name, descriptor");
                 String owner = fields[0];
                 if (!classes.containsKey(owner)) {
                     var entry = jar.getJarEntry(owner.replace('.', '/') + ".class");
@@ -297,6 +328,14 @@ public final class ClassHasher {
                     else try (var input = jar.getInputStream(entry)) { classes.put(owner, new ClassHasher(input.readAllBytes())); }
                 }
                 ClassHasher target = classes.get(owner);
+                if (list) {
+                    if (target == null) throw new IOException("Missing mirror class: " + owner);
+                    for (Method method : target.methods) {
+                        records.add("{\"owner\":" + quote(owner) + ",\"name\":" + quote(method.name)
+                                + ",\"descriptor\":" + quote(method.descriptor) + ",\"targetHash\":" + quote(target.hash(method)) + "}");
+                    }
+                    continue;
+                }
                 String targetHash = "null";
                 List<String> alternatives = new ArrayList<>();
                 if (target != null) {

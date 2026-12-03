@@ -1,0 +1,19 @@
+gaius-source-patch 2
+base 852dc1f3ea2a67266581bc51f861adc777655c609008ab38af35cb24f8339280
+result 7572da215fe89fd87f4da52c9bd365b67d02e5f589554c4da107b81ded690955
+@@ 14 0
+=2 1
++ *  Modified for Gaius: Included deflate handling in the browser class-library override.
+@@ 79 1
+@@ 94 0
++            case JZlib.Z_BUF_ERROR:
++                if (flushParam == Z_FINISH) {
+~95 20
+~47 16
+=90 1
+@@ 101 0
+=15 1
+@@ 160 1
+@@ 176 1
+@@ 204 1
+@@ 212 1

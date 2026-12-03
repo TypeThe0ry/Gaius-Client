@@ -425,7 +425,12 @@ elif ! verify_identity wasm-hotpath "$wasm_hotpath"; then
 fi
 rm -f "$dist/${GAIUS_TARGET_FILE:-classes.js}.map" \
   "$dist/${GAIUS_TARGET_FILE:-classes.js}.teavmdbg"
-cp "$root/relay-nodes.json" "$dist/relay-nodes.json"
+relay_nodes="${GAIUS_RELAY_NODES_FILE:-$root/relay-nodes.json}"
+[[ "$relay_nodes" = /* && -s "$relay_nodes" ]] || {
+  echo "Missing or non-absolute relay registry: $relay_nodes" >&2
+  exit 1
+}
+cp "$relay_nodes" "$dist/relay-nodes.json"
 write_identity relay-registry "$dist/relay-nodes.json"
 GAIUS_DIST_DIRECTORY="$dist" GAIUS_COMPRESS_EXCLUDE=Gaius.html "$root/port/scripts/compress-dist.sh"
 GAIUS_BUILD_ROOT="$build_root" GAIUS_DIST_DIRECTORY="$dist" \

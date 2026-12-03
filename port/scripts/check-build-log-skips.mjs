@@ -16,7 +16,7 @@
 // "PATCH_TARGET_SKIPPED <id> target=<target>": a wasmgc build
 // (GAIUS_TEAVM_TARGET=wasmgc) the JavaScript-only patches ("<KIND> js"), a js
 // build the WebAssembly GC-only ones ("<KIND> wasmgc"); exactly the ids that
-// port/tools/target-skips/<target>.txt lists for the profile.
+// port/tools/target-skips/<target>.policy lists for the profile.
 //
 //   node port/scripts/check-build-log-skips.mjs --profile 26.3 build.log
 //   node port/scripts/check-build-log-skips.mjs --profile 26.2 build.log
@@ -26,7 +26,7 @@
 //   - BRINGUP_SKIP ids must be listed, and bring-up skips are refused for a
 //     profile whose bringupAllowed is false and for logs of non-bring-up builds;
 //   - PATCH_TARGET_SKIPPED ids must equal the target's list for the profile
-//     (target-skips/js.txt for a js log, target-skips/wasmgc.txt for a wasmgc log);
+//     (target-skips/js.policy for a js log, target-skips/wasmgc.policy for a wasmgc log);
 //   - a PATCH_FAILED line, or a disabled REQUIRED patch, fails the gate;
 //     PATCH_DISABLED lines of other kinds are warnings (errors with
 //     --no-disabled);
@@ -44,7 +44,7 @@
 import {existsSync, readFileSync, readdirSync} from "node:fs";
 import {basename, dirname, resolve} from "node:path";
 import {fileURLToPath} from "node:url";
-import {notApplicableDeclaration, parseSpec, sourceRegistrations} from "../tools/patchkit/patchkit.mjs";
+import {notApplicableDeclaration, parseSpec, readTargetSkips, sourceRegistrations, targetSkipPath} from "../tools/patchkit/patchkit.mjs";
 import {escapeRegExp} from "./verification-profiles.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -127,7 +127,7 @@ function readBringupList(id) {
   return entries;
 }
 
-// port/tools/target-skips/<target>.txt: "<patchId> | <profiles> | <reason>", where
+// port/tools/target-skips/<target>.policy: "<patchId> | <profiles> | <reason>", where
 // <profiles> is "*" or the profile terms of the patch's PatchRegistry spec: a comma-separated
 // union of profile ids, ">=<id>" and "<=<id>", compared on the leading dotted numbers as
 // PatchRegistry.Spec.coversProfile does (">=26.2" covers 26.2, 26.3 and "26.4-snapshot-2").
@@ -156,23 +156,8 @@ function coversProfile(terms, profileId) {
   });
 }
 
-function readTargetSkipList(name) {
-  const path = resolve(root, "port/tools/target-skips", `${name}.txt`);
-  const entries = new Map();
-  if (!existsSync(path)) usage(`port/tools/target-skips/${name}.txt is missing for target ${name}`);
-  readFileSync(path, "utf8").split(/\r?\n/).forEach((rawLine, index) => {
-    const line = rawLine.replace(/#.*$/, "").trim();
-    if (!line) return;
-    const fields = line.split("|").map((field) => field.trim());
-    if (fields.length !== 3 || !/^[A-Za-z0-9_$][A-Za-z0-9_$.:@-]*$/.test(fields[0])
-        || !/^(?:\*|(?:>=|<=)?\d+(?:\.\d+)+(?:,(?:>=|<=)?\d+(?:\.\d+)+)*)$/.test(fields[1]) || !fields[2]) {
-      usage(`port/tools/target-skips/${name}.txt:${index + 1} must be "<patchId> | <profiles> | <reason>"`);
-    }
-    if (entries.has(fields[0])) usage(`port/tools/target-skips/${name}.txt lists ${fields[0]} twice`);
-    entries.set(fields[0], {profiles: fields[1] === "*" ? null : fields[1].split(","),
-      reason: fields[2]});
-  });
-  return entries;
+function readTargetSkipList(name, policyPath) {
+  try { return readTargetSkips(name, root, policyPath); } catch (error) { usage(error.message); }
 }
 
 // A profile whose port/versions JSON has "bringupAllowed": false never builds in bring-up mode.
@@ -335,18 +320,19 @@ for (const {id, where} of declaredSeen) {
 }
 const targetSkipCount = [...targetSkipped.values()].reduce((sum, count) => sum + count, 0);
 {
-  const expected = new Map([...readTargetSkipList(target)]
-    .filter(([, entry]) => coversProfile(entry.profiles, profile)));
+  const policyPath = targetSkipPath(target, root).replaceAll("\\", "/");
+  const expected = new Map([...readTargetSkipList(target, policyPath)]
+    .filter(([, entry]) => coversProfile(entry.profiles === "*" ? null : entry.profiles.split(","), profile)));
   for (const [id, count] of targetSkipped) {
     if (!expected.has(id)) {
-      errors.push(`${id} was skipped for ${target}, but port/tools/target-skips/${target}.txt does not list it for ${profile}`);
+      errors.push(`${id} was skipped for ${target}, but ${policyPath} does not list it for ${profile}`);
     } else if (count !== 1) {
       errors.push(`${id} was skipped for ${target} ${count} times`);
     }
   }
   for (const id of expected.keys()) {
     if (!targetSkipped.has(id)) {
-      errors.push(`port/tools/target-skips/${target}.txt lists ${id} for ${profile}, but the ${target} build did not skip it`);
+      errors.push(`${policyPath} lists ${id} for ${profile}, but the ${target} build did not skip it`);
     }
   }
 }

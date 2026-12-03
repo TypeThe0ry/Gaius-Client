@@ -32,6 +32,39 @@ def replace_required(text: str, old: str, new: str, label: str) -> str:
     raise RuntimeError(f"index.html patch point was not found: {label}")
 
 
+def render_launcher_relays(text: str) -> str:
+    """Render the trust anchor from the same registry the packagers embed."""
+    from relay_artifact_gate import canonical_nodes
+
+    marker = "      /* @gaius:built-in-public-relays@ */"
+    header = """      // This launcher-owned list is the trust anchor. Keep it in sync with the
+      // curated relay-nodes.json. Embedded configuration and the fetched registry
+      // may narrow it, including disabling a node, but may never add an endpoint.
+      const builtInPublicRelays = ["""
+    if '<script id="gaius-relay-origin-warmup">' not in text:
+        return text  # Older launchers have no warmup script.
+
+    def js_string(value: str) -> str:
+        # Keep the reference single-quoted spelling and escape inline-script delimiters.
+        return "'" + json.dumps(value, ensure_ascii=True)[1:-1].replace("'", r"\'").replace("<", r"\u003c") + "'"
+
+    rows = [header]
+    for node in canonical_nodes(Path(__file__).resolve().parents[2]):
+        if not isinstance(node, dict) or not all(isinstance(node.get(k), str) and node[k] for k in ("id", "url")):
+            raise RuntimeError("launcher relay must have a nonempty string id and url")
+        enabled = (node.get("enabled", True) is True and node.get("use", "both") in ("both", "multiplayer")
+                   and not node.get("token") and node.get("requiresToken") is not True)
+        rows.append(f"        {{id: {js_string(node['id'])}, url: {js_string(node['url'])}, "
+                    f"enabled: {'true' if enabled else 'false'}}},")
+    rows.append("      ];")
+    # A repeated postprocess (including a registry switch) can start from a rendered page.
+    pattern = rf"^(?:{re.escape(marker)}|{re.escape(header)}\n(?:        \{{id:[^\n]*\n)*      \];)$"
+    text, count = re.subn(pattern, lambda _: "\n".join(rows), text, flags=re.MULTILINE)
+    if count != 1:
+        raise RuntimeError("expected exactly one launcher relay declaration")
+    return text
+
+
 def release_version() -> str:
     """Preserve the authoritative release identity in the launcher and runtime."""
     return (Path(__file__).resolve().parents[2] / "VERSION").read_text(
@@ -1166,6 +1199,8 @@ def patch_early_profile_id(text: str, profile: dict) -> str:
     fields, never by comparing version ids. A page from an older template gets the block
     inserted.
     """
+    semantics = (profile.get("featureSemantics") or {}).get("code")
+    semantics_code = semantics if type(semantics) is int and 0 <= semantics <= 255 else -1
     block = (
         f'  <script {EARLY_PROFILE_MARKER}>\n'
         "    // The graphics quality layer the boot script loads caps the canvas ratio per profile, so the\n"
@@ -1176,6 +1211,13 @@ def patch_early_profile_id(text: str, profile: dict) -> str:
         f'    window.__gaiusTerrainSectionUniformBlock = {json.dumps(profile.get("terrainSectionUniformBlock", False))};\n'
         # Release default of the browser worldgen kernel; ?worldgenKernel= still overrides it.
         f'    window.__gaiusWorldgenKernelDefault = {json.dumps(profile.get("worldgenKernelDefault", True) is not False)};\n'
+        f'    window.__gaiusFeaturesKernelSupported = {json.dumps(profile.get("featuresKernelSupported") is True)};\n'
+        f'    window.__gaiusFeaturesKernelDefault = {json.dumps(profile.get("featuresKernelDefault") is True)};\n'
+        f'    window.__gaiusFeatureSemanticsCode = {semantics_code};\n'
+        # Release default of Wasm-to-JS boundary batching; ?jsbatch=0|1 still overrides it.
+        f'    window.__gaiusJsBatchDefault = {json.dumps(profile.get("jsBatchDefault") is True)};\n'
+        f'    window.__gaiusCpuesdgDefault = {json.dumps(profile.get("cpuesdgDefault") is True)};\n'
+        f'    window.__gaiusSgRefreshDefault = {json.dumps(profile.get("sgrefreshDefault") is True)};\n'
         "  </script>\n"
     )
     text = EARLY_PROFILE_PATTERN.sub("", text)
@@ -1260,6 +1302,7 @@ def patch_index(
     )
     text = index.read_text(encoding="utf-8")
     original = text
+    text = render_launcher_relays(text)
     text = migrate_text_shader_diagnostics(text)
     selected_profile = profile or load_profile_for_version(minecraft_version)
     # The historical replacement templates below are intentionally written

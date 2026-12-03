@@ -39,6 +39,8 @@ public final class CoreEncoder {
     long passSplits;
     long uniformRenames;
     long uniformAheadWrites;
+    private int nextBatchFenceEpoch;
+    private boolean batchFenceArmed;
 
     // ---- renamed uniform writes ------------------------------------------------------------------
     //
@@ -405,6 +407,10 @@ public final class CoreEncoder {
         this.renames.clear();
         this.uniformReads.clear();
         this.transientMemory.flush();
+        if (this.batchFenceArmed) {
+            WebGpuGlue.armFenceEpoch(this.nextBatchFenceEpoch);
+            this.batchFenceArmed = false;
+        }
         WebGpuGlue.submit();
         this.submits++;
         this.device.reclaimRegionArena();
@@ -474,6 +480,13 @@ public final class CoreEncoder {
     }
 
     public CoreFence createFence() {
+        if (WebGpuGlue.batchFenceAvailable()) {
+            if (!this.batchFenceArmed) {
+                this.nextBatchFenceEpoch = this.nextBatchFenceEpoch == Integer.MAX_VALUE ? 1 : this.nextBatchFenceEpoch + 1;
+                this.batchFenceArmed = true;
+            }
+            return new CoreFence(this.nextBatchFenceEpoch, WebGpuGlue.batchGpuGeneration(), true);
+        }
         return new CoreFence(WebGpuGlue.createFence());
     }
 

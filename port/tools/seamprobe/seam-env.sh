@@ -3,7 +3,7 @@
 # Offline: the vanilla jar and libraries come from port/work/<profile>, ASM and the TeaVM JSO jars
 # from the local Maven repository (GAIUS_MAVEN_REPOSITORY, default ~/.m2/repository).
 #
-#   seam_env_init ROOT PROFILE        sets SEAM_PROFILE SEAM_GENERATION SEAM_DIR SEAM_JAR SEAM_JAVA
+#   seam_env_init ROOT PROFILE [WORK_ROOT]  sets SEAM_PROFILE SEAM_GENERATION SEAM_DIR SEAM_JAR SEAM_JAVA
 #                                     SEAM_JAVAC SEAM_SEP SEAM_LIBS SEAM_TEAVM SEAM_ASM
 #   seam_compile OUT [EXTRA_ROOT...]  compiles the WebGPU core and the profile's seam (plus extra
 #                                     source roots) into OUT/core and OUT/seam; sets SEAM_CLASSPATH
@@ -20,6 +20,7 @@ seam_path() {
 seam_env_init() {
   local root="$1"
   SEAM_PROFILE="$2"
+  local work="${3:-$root/port/work}/$SEAM_PROFILE"
   local profile_json="$root/port/versions/$SEAM_PROFILE.json"
   if [[ ! -f "$profile_json" ]]; then
     echo "Unknown profile $SEAM_PROFILE: $profile_json is missing" >&2
@@ -27,7 +28,7 @@ seam_env_init() {
   fi
   SEAM_GENERATION="$(jq -r '.renderSeam // "none"' "$profile_json" | tr -d '\r')"
   SEAM_DIR="$root/port/mc/seams/$SEAM_GENERATION"
-  SEAM_JAR="$root/port/work/$SEAM_PROFILE/client-named.jar"
+  SEAM_JAR="$work/client-named.jar"
   local java_home="${JAVA_HOME:-${GAIUS_JAVA_HOME:-}}"
   if [[ -n "$java_home" ]]; then
     java_home="$(seam_path "$java_home")"
@@ -64,7 +65,7 @@ seam_env_init() {
     SEAM_ASM="$SEAM_ASM${SEAM_ASM:+$SEAM_SEP}$(seam_path "$jar")"
   done
   SEAM_LIBS=""
-  local classpath="$root/port/work/$SEAM_PROFILE/classpath.txt"
+  local classpath="$work/classpath.txt"
   if [[ -f "$classpath" ]]; then
     # fetch-version.sh writes the host's class path: ';'-separated with drive letters, or
     # ':'-separated (POSIX paths, including Git Bash's /d/...).
@@ -105,6 +106,27 @@ seam_compile() {
   local classpath
   classpath="$(seam_path "$out/core")$SEAM_SEP$(seam_path "$SEAM_JAR")$SEAM_SEP$SEAM_TEAVM"
   [[ -n "$SEAM_LIBS" ]] && classpath="$classpath$SEAM_SEP$SEAM_LIBS"
+  if [[ "$SEAM_GENERATION" == renderpearl-1 ]]; then
+    # RpDevice calls the classlib's HostLoop. Keep these support classes outside
+    # OUT/seam so the probe only scans the seam's own references.
+    local repository="${GAIUS_MAVEN_REPOSITORY:-$HOME/.m2/repository}"
+    local teavm_version platform
+    teavm_version="$(jq -er '.teaVMVersion' "$root/port/config.json" | tr -d '\r')"
+    platform="$repository/org/teavm/teavm-platform/$teavm_version/teavm-platform-$teavm_version.jar"
+    if [[ ! -f "$platform" ]]; then
+      echo "Missing $platform (offline Maven repository)" >&2
+      return 1
+    fi
+    mkdir -p "$out/support"
+    if ! "$SEAM_JAVAC" -J-Duser.language=en --release 21 -proc:none -nowarn \
+        -classpath "$SEAM_TEAVM$SEAM_SEP$(seam_path "$platform")" -d "$(seam_path "$out/support")" \
+        "$root/port/overrides/classlib/src/main/java/dev/gaius/browser/HostLoop.java" \
+        >"$out/javac-support.log" 2>&1; then
+      cat "$out/javac-support.log" >&2
+      return 1
+    fi
+    classpath="$classpath$SEAM_SEP$(seam_path "$out/support")$SEAM_SEP$(seam_path "$platform")"
+  fi
   if ! "$SEAM_JAVAC" -J-Duser.language=en --release 21 -proc:none -nowarn -classpath "$classpath" \
       -d "$(seam_path "$out/seam")" "${sources[@]}" >"$out/javac-seam.log" 2>&1; then
     cat "$out/javac-seam.log" >&2

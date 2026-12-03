@@ -1,0 +1,52 @@
+gaius-source-patch 2
+base 2c56c975fd3e56949a4e368d642b04a231fa881a858a22cbad841d7e94ddd793
+result 86cfed3ac6b7f208aab707e25a96b0e79c4ed8dcbeb68905a019c0eb16168580
+@@ 1 1
++ *  Licensed to the Apache Software Foundation (ASF) under one or more
++ *  contributor license agreements.  See the NOTICE file distributed with
++ *  this work for additional information regarding copyright ownership.
++ *  The ASF licenses this file to You under the Apache License, Version 2.0
++ *  (the "License"); you may not use this file except in compliance with
++ *  the License.  You may obtain a copy of the License at
+@@ 3 5
++ *     http://www.apache.org/licenses/LICENSE-2.0
+@@ 14 0
+=2 1
++ *  Based on TeaVM 0.15's THashSet (Copyright Alexey Andreev, Apache License 2.0), which derives
++ *  from Apache Harmony. Modified for Gaius: the copy constructor, the sized factory and clone
++ *  size the backing map like the JDK's HashSet.
+@@ 15 0
+=16 1
+@@ 17 1
+@@ 25 3
++ * HashSet over a {@link THashMap}, so a set built by the same operations iterates in the JDK's
++ * order. TLinkedHashSet passes a TLinkedHashMap through the package constructor.
+@@ 32 3
+@@ 39 6
+@@ 49 9
+@@ 62 7
++    /** A set of the collection's elements, added one by one in its iteration order. */
+@@ 70 1
++        this(new THashMap<>(copyCapacity(collection.size())));
+@@ 80 8
++    private static int copyCapacity(int size) {
++        return (int) Math.ceil(Math.max(size, 12) / 0.75);
+=37 1
+=16 1
++    public static <T> THashSet<T> newHashSet(int numElements) {
++        if (numElements < 0) {
+=188 1
+=73 1
++        return new THashSet<>(THashMap.capacityFor(numElements));
+=37 1
+=16 1
+@@ 93 6
+@@ 104 7
+@@ 123 8
+@@ 136 7
+@@ 148 6
+@@ 159 7
+@@ 171 5
+@@ 180 5
+=192 1
+@@ 186 8

@@ -19,7 +19,7 @@
 // Gaius use of such an API fails here instead of in a 20-minute TeaVM build.
 // The scan covers the whole jar, unreachable code included; references that
 // TeaVM's reachability analysis never reaches are listed per profile in
-// port/scripts/link-gap/known-<id>.json with the reason they are harmless.
+// the profile’s reviewed link-gap policy.
 //
 // Prerequisites for a profile: build-overlays.sh, generate-pom.sh and a
 // javac-only Maven compile of the generated POM (mvnw -f <pom> compile).
@@ -41,8 +41,8 @@
 //   --baseline <json>        fail on issues that are not in the baseline (26.2 rule)
 //   --expect-zero            fail on any issue that is not in the known-issue
 //                            list (26.3 rule)
-//   --known <json>           known-issue list for --expect-zero (default
-//                            port/scripts/link-gap/known-<id>.json when present)
+//   --known <path>           approval policy for --expect-zero (.sha256 or private JSON)
+//                            default: public digest policy for 26.3
 //   --no-known               --expect-zero counts every issue
 //   --write-known <json>     write the current issue set as a known-issue list:
 //                            keeps the reason of every key already in the list,
@@ -57,6 +57,7 @@ import {existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from "node
 import {homedir, tmpdir} from "node:os";
 import {basename, dirname, isAbsolute, join, resolve} from "node:path";
 import {fileURLToPath} from "node:url";
+import {knownDigest, readDigestPolicy, readPrivateKnown} from "./link-gap/known-policy.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const scannerSource = join(root, "port/scripts/link-gap/LinkGapScanner.java");
@@ -271,32 +272,22 @@ if (options.baseline) {
     `unchanged=${issues.size - added.length}`);
   if (added.length > 0) failed = true;
 }
-// Known-issue list: {"format": "gaius-link-gap-known/1", "profile": id,
-//   "groups": [{"reason": text, "issues": [key, ...]}, ...]}.
 const defaultKnownPath = join(root, "port/scripts/link-gap", `known-${profile}.json`);
 const knownPath = options["no-known"] ? null
   : options.known ? fromRoot(options.known)
-    : existsSync(defaultKnownPath) ? defaultKnownPath : null;
-function readKnown(path) {
-  const list = JSON.parse(readFileSync(path, "utf8"));
-  if (list.format !== "gaius-link-gap-known/1") usage(`${path} has an unknown format`);
-  if (list.profile !== profile) usage(`${path} is for profile ${list.profile}, not ${profile}`);
-  const reasons = new Map();
-  for (const group of list.groups ?? []) {
-    if (typeof group.reason !== "string" || !group.reason.trim()) {
-      usage(`${path}: every group needs a reason`);
-    }
-    for (const key of group.issues ?? []) {
-      if (reasons.has(key)) usage(`${path}: ${key} is listed twice`);
-      reasons.set(key, group.reason);
-    }
-  }
-  return reasons;
+    : profile === "26.3" ? join(root, "port/scripts/link-gap/known-26.3.sha256")
+      : existsSync(defaultKnownPath) ? defaultKnownPath : null;
+function readPolicy(read, path) {
+  try { return read(path, profile); } catch (error) { usage(error.message); }
 }
 if (options["expect-zero"]) {
-  const reasons = knownPath ? readKnown(knownPath) : new Map();
-  const unknown = [...issues.keys()].filter((key) => !reasons.has(key)).sort();
-  const stale = [...reasons.keys()].filter((key) => !issues.has(key)).sort();
+  const digestPolicy = knownPath?.endsWith(".sha256");
+  const approved = !knownPath ? new Set() : digestPolicy
+    ? readPolicy(readDigestPolicy, knownPath).scan : readPolicy(readPrivateKnown, knownPath);
+  const idFor = (key) => digestPolicy ? knownDigest(profile, "scan", key) : key;
+  const seen = new Set([...issues.keys()].map(idFor));
+  const unknown = [...issues.keys()].filter((key) => !approved.has(idFor(key))).sort();
+  const stale = [...approved.keys()].filter((id) => !seen.has(id)).sort();
   show("ISSUE", unknown);
   for (const key of stale) console.log(`KNOWN_RESOLVED ${key}`);
   console.log(`LINK_GAP_KNOWN list=${knownPath ? basename(knownPath) : "none"} ` +
@@ -305,7 +296,8 @@ if (options["expect-zero"]) {
 }
 if (options["write-known"]) {
   const target = fromRoot(options["write-known"]);
-  const previous = existsSync(target) ? readKnown(target) : new Map();
+  if (target.endsWith(".sha256")) usage("--write-known requires a private JSON output");
+  const previous = existsSync(target) ? readPolicy(readPrivateKnown, target) : new Map();
   const reason = options["known-reason"];
   const byReason = new Map();
   for (const key of [...issues.keys()].sort()) {

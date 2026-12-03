@@ -177,6 +177,7 @@ public final class GaiusPatcher {
                   --work <dir>           Where fetched files are written (default: per version)
                   --mappings <file>      Use this client_mappings file for 1.21.11 instead of
                                          downloading it from Mojang
+                  --relay-nodes <file>   Copy this relay registry byte-for-byte into the staged build
                   --shader-toolchain <dir> Use a verified prebuilt shader toolchain
                   --toolchain-dir <dir>   Use this local cache for verified build tools
                   --quality <tier>       First-run quality tier: low, mid, high, ultra
@@ -284,8 +285,11 @@ public final class GaiusPatcher {
             String only = args.options.get("only");
             Set<String> ids = only == null ? Set.of() : new LinkedHashSet<>(Arrays.asList(only.split(",", -1)));
             boolean hasClosure = manager.lock.containsKey("mavenRepository");
+            boolean wantsShader = ids.isEmpty() || ids.contains("shader-toolchain");
+            var shaderAsset = wantsShader ? manager.shaderReleaseAsset() : null;
             for (String id : ids) {
-                if (!(hasClosure && id.equals("maven-repository")) && locked.stream().noneMatch(tool -> tool.id().equals(id))
+                if (!(shaderAsset != null && id.equals("shader-toolchain"))
+                        && !(hasClosure && id.equals("maven-repository")) && locked.stream().noneMatch(tool -> tool.id().equals(id))
                         && host.stream().noneMatch(tool -> tool.id().equals(id))) {
                     throw new PatcherException("unknown or non-installable tool ID: " + id);
                 }
@@ -309,9 +313,12 @@ public final class GaiusPatcher {
                     }
                 }
             }
+            boolean downloadShader = shaderAsset != null && manager.shaderDirectory(args) == null
+                    && manager.findArtifactSource(shaderAsset.file()) == null && !manager.offline;
             long total = wanted.stream().mapToLong(tool -> Math.max(0, tool.artifact().bytes())).sum()
                     + pendingMaven.stream().mapToLong(entry -> entry.artifact().bytes()).sum()
-                    + pendingHost.stream().mapToLong(ToolchainManager.Artifact::bytes).sum();
+                    + pendingHost.stream().mapToLong(ToolchainManager.Artifact::bytes).sum()
+                    + (downloadShader ? shaderAsset.bytes() : 0);
             long done = 0;
             progress("", "starting", 0, total, null);
             for (Locked tool : wanted) {
@@ -344,6 +351,14 @@ public final class GaiusPatcher {
                         received -> progress("maven-repository", "download", previous + received, total, null));
                 done += entry.artifact().bytes();
                 progress("maven-repository", "verified", done, total, null);
+            }
+            if (shaderAsset != null) {
+                long previous = done;
+                var directory = manager.resolveShaderToolchain(args, true,
+                        received -> progress("shader-toolchain", "download", previous + received, total, null));
+                manager.verifyShaderToolchain(directory);
+                if (downloadShader) done += shaderAsset.bytes();
+                progress("shader-toolchain", "verified", done, total, null);
             }
             progress("", "complete", done, total, null);
             return 0;
@@ -459,11 +474,17 @@ public final class GaiusPatcher {
             var shader = Json.object(Json.object(manager.lock, "wasm"), "shader");
             Path shaderPath = manager.shaderDirectory(args);
             var shaderCheck = manager.inspectShader(shaderPath);
-            var shaderRow = row("shader-toolchain", "Prebuilt shader toolchain", List.of("26.3"), shaderCheck.state(), 0, "",
-                    shaderPath == null ? manager.toolDestination("shader-toolchain") : shaderPath,
-                    Json.string(shader, "manifestSha256"), false, "");
+            var release = manager.shaderReleaseAsset();
+            boolean installable = release != null && shaderPath == null;
+            var shaderRow = row("shader-toolchain", "Prebuilt shader toolchain", List.of("26.3"),
+                    installable ? "missing" : shaderCheck.state(), release == null ? 0 : release.bytes(),
+                    release == null ? "" : release.url(),
+                    shaderPath != null ? shaderPath : release == null ? manager.toolDestination("shader-toolchain")
+                            : manager.cache.resolve("shader-toolchain"),
+                    Json.string(shader, "manifestSha256"), installable, "");
             if (shaderCheck.state().equals("missing-offline")) {
-                shaderRow.put("hint", SHADER_RELEASE_HINT);
+                shaderRow.put("hint", release == null ? SHADER_RELEASE_HINT
+                        : "Install the verified Release asset with tools install --only shader-toolchain --json-progress.");
             }
             shaderRow.put("expectedFiles", List.copyOf(shaderCheck.pins().keySet()));
             shaderRow.put("differingFiles", shaderCheck.differingFiles());
@@ -840,7 +861,7 @@ public final class GaiusPatcher {
             String metadataPath = relativePath(minecraftDir, Sources.versionMetadataPath(minecraftDir, profile));
             Map<String, Object> metadata;
             try {
-                metadata = new Sources(minecraftDir, profile.id, true).versionMetadata(profile);
+                metadata = new Sources(minecraftDir, profile.id, true).versionMetadata(profile).fields();
             } catch (PatcherException | UncheckedIOException error) {
                 return blocked(groups, metadataPath, "version-metadata-invalid");
             }
@@ -1051,9 +1072,11 @@ public final class GaiusPatcher {
             System.out.println("Local installation: " + minecraftDir
                     + (Files.isDirectory(minecraftDir) ? "" : " (not found)"));
 
-            Map<String, Object> metadata = sources.versionMetadata(profile);
+            Sources.VersionMetadata launcher = sources.versionMetadata(profile);
+            Map<String, Object> metadata = launcher.fields();
             Path versionMetadata = work.resolve("version.json");
-            writeString(versionMetadata, Json.write(metadata));
+            // Build identity hashes the launcher's UTF-8 text, not a reserialization.
+            writeString(versionMetadata, launcher.text());
             Job client = clientJob(profile, minecraftDir, work);
             sources.obtain(client);
             List<Path> stagedFiles = new ArrayList<>(List.of(versionMetadata, client.target));
@@ -1301,16 +1324,19 @@ public final class GaiusPatcher {
             return minecraftDir.resolve("versions").resolve(profile.id).resolve(profile.id + ".json");
         }
 
-        Map<String, Object> versionMetadata(VersionProfile profile) {
+        record VersionMetadata(String text, Map<String, Object> fields) {}
+
+        VersionMetadata versionMetadata(VersionProfile profile) {
             Path local = versionMetadataPath(minecraftDir, profile);
             if (!Files.isRegularFile(local)) {
                 throw notInstalled("the version metadata " + local);
             }
-            Map<String, Object> metadata = Json.asObject(Json.parse(readString(local)), profile.id + ".json");
+            String text = readString(local);
+            Map<String, Object> metadata = Json.asObject(Json.parse(text), profile.id + ".json");
             if (metadata.get("downloads") instanceof Map<?, ?> downloads
                     && downloads.get("client") instanceof Map<?, ?> client
                     && profile.clientSha1.equals(client.get("sha1"))) {
-                return metadata;
+                return new VersionMetadata(text, metadata);
             }
             throw new PatcherException(local + " does not describe the official " + profile.id
                     + " client this patcher supports. Reinstall " + profile.id + " in the official launcher.");
@@ -1524,7 +1550,8 @@ public final class GaiusPatcher {
         final List<String[]> prefixSuffix = new ArrayList<>();
 
         static AssetSelection load(Path profiles) {
-            Path file = Locations.patcherDir(profiles).resolve("asset-selection.json");
+            Path patcher = Locations.patcherDir(profiles);
+            Path file = LocalMetadata.path(patcher.getParent(), "patcher/asset-selection.json");
             AssetSelection selection = new AssetSelection();
             Map<String, Object> json = Json.asObject(Json.parse(readString(file)), file.toString());
             for (Object value : Json.array(json, "exact")) {
@@ -1676,6 +1703,46 @@ public final class GaiusPatcher {
         }
     }
 
+    static final class LocalMetadata {
+        static Path configured() {
+            String value = System.getenv("GAIUS_LOCAL_METADATA_DIR");
+            return value == null || value.isBlank() ? null : Paths.get(value).toAbsolutePath().normalize();
+        }
+
+        static Path path(Path source, String logical) {
+            Path directory = configured();
+            if (directory == null) return source.resolve(logical);
+            Path file = directory.resolve(logical);
+            Path lock = source.resolve("patcher/local-metadata.lock");
+            Map<String, Object> pins = Json.asObject(Json.parse(readString(lock)), lock.toString());
+            String expected = Json.string(pins, logical);
+            if (Files.isSymbolicLink(file)) throw new PatcherException("local metadata is a symlink: " + file);
+            ToolchainManager.verifyFile("local metadata " + logical, file, expected);
+            return file;
+        }
+
+        static void verifyBuild(Path source, String version) {
+            if (configured() == null) {
+                if (!Files.isRegularFile(source.resolve("port/native/kernel-mirror.toml"))) {
+                    throw new PatcherException("prepare local metadata and set GAIUS_LOCAL_METADATA_DIR");
+                }
+                return;
+            }
+            path(source, "patcher/asset-selection.json");
+            path(source, "port/native/kernel-mirror.toml");
+            for (String name : List.of("kernel-mirror.lock", "patch-manifest.js.json",
+                    "patch-manifest.wasmgc.json", "spi.fingerprint", "usage.lock")) {
+                path(source, "port/mc/profiles/" + version + "/" + name);
+            }
+            if (Set.of("26.3", "26.2", "1.21.11").contains(version)) {
+                Path profile = source.resolve("port/versions").resolve(version + ".json");
+                int protocol = Json.integer(Json.asObject(Json.parse(readString(profile)), profile.toString()),
+                        "protocolVersion");
+                path(source, "apps/bridge/protocols/" + protocol + ".json");
+            }
+        }
+    }
+
     // ------------------------------------------------------------- toolchain
 
     static final class ToolchainManager {
@@ -1711,9 +1778,16 @@ public final class GaiusPatcher {
                 try {
                     unpack = Files.createTempDirectory(target.getParent(), ".unpack-");
                     extractMembers(unpack);
-                    for (Path packageFile : runtime) {
-                        runExtraction(List.of("dpkg-deb", "-x", packageFile.toString(), unpack.resolve("runtime").toString()),
-                                packageFile);
+                    if (!runtime.isEmpty()) {
+                        Path runtimeRoot = Files.createDirectory(unpack.resolve("runtime"));
+                        for (Path packageFile : runtime) {
+                            // The pinned packages also ship documentation with links to other packages.
+                            // Stage just the library subtree used by LLVM, then validate the full layout.
+                            runExtraction(List.of("bash", "-o", "pipefail", "-c", """
+                                    dpkg-deb --fsys-tarfile "$1" | tar --no-same-owner --no-same-permissions \
+                                        -xf - -C "$2" -- ./usr/lib/x86_64-linux-gnu/
+                                    """, "unpack-runtime", packageFile.toString(), runtimeRoot.toString()), packageFile);
+                        }
                     }
                     verifyLayout(unpack);
                     try {
@@ -1855,10 +1929,8 @@ public final class GaiusPatcher {
             Path jdkHome = verifyRuntimeJdk(args, version);
             boolean stagedJdk = !jdkHome.equals(Paths.get(System.getProperty("java.home")).toAbsolutePath().normalize());
 
-            Path shader = version.equals("26.3") ? resolveShaderToolchain(args) : null;
-            if (version.equals("26.3")) {
-                verifyShaderToolchain(shader);
-            }
+            Path shader = resolveShaderToolchain(args);
+            verifyShaderToolchain(shader);
 
             Artifact maven = artifact("Maven", Json.object(lock, "maven"));
             Artifact vineflower = artifact("Vineflower", vineflowerPin);
@@ -1956,13 +2028,14 @@ public final class GaiusPatcher {
         }
 
         void preflight(String version, Args args) {
-            if (!version.equals("26.3")) return;
             verifyShaderToolchain(resolveShaderToolchain(args));
         }
 
         private Path verifyRuntimeJdk(Args args, String profileVersion) {
             VersionProfile profile = VersionProfile.load(Locations.profilesDir(args), profileVersion);
-            int required = profile.javaVersion;
+            Map<String, Object> jdk = Json.object(lock, "jdk");
+            int lockedFeature = Json.integer(jdk, "feature");
+            int required = Math.max(profile.javaVersion, lockedFeature);
             int current;
             try {
                 current = Integer.parseInt(System.getProperty("java.specification.version", "0"));
@@ -1973,8 +2046,6 @@ public final class GaiusPatcher {
             if (current >= required && Files.isRegularFile(jdkExecutable(currentJavaHome, "javac"))) {
                 return currentJavaHome;
             }
-            Map<String, Object> jdk = Json.object(lock, "jdk");
-            int lockedFeature = Json.integer(jdk, "feature");
             String key = osArchKey();
             if (key.isEmpty()) throw new PatcherException("no pinned JDK package for this platform; install a compatible JDK");
             Map<String, Object> distribution = Json.object(Json.object(jdk, "distributions"), key);
@@ -2023,7 +2094,7 @@ public final class GaiusPatcher {
             Map<String, Object> shader = Json.object(Json.object(lock, "wasm"), "shader");
             verifyFile("Rust kernel Cargo.lock", sourceRoot.resolve("port/native/Cargo.lock"),
                     Json.string(kernel, "cargoLockSha256"));
-            verifyFile("kernel mirror lock", sourceRoot.resolve("port/native/kernel-mirror.toml"),
+            verifyFile("kernel mirror lock", LocalMetadata.path(sourceRoot, "port/native/kernel-mirror.toml"),
                     Json.string(kernel, "kernelMirrorSha256"));
             verifyFile("shader source pins", sourceRoot.resolve("port/wasm/shader-toolchain/pins.env"),
                     Json.string(shader, "pinsSha256"));
@@ -2135,7 +2206,17 @@ public final class GaiusPatcher {
                     // A cancelled job may already have read the last byte.
                     return publishDownload(artifact, partial, target, replace);
                 }
-                download(artifact, partial, progress);
+                for (int attempt = 1; ; attempt++) {
+                    try {
+                        download(artifact, partial, progress, 30_000 * attempt);
+                        break;
+                    } catch (java.net.SocketTimeoutException timeout) {
+                        if (attempt == 3) throw timeout;
+                        // Reopen the pinned origin; resume only with a valid Content-Range.
+                        if (artifact.bytes() > 0 && Files.isRegularFile(partial)
+                                && Files.size(partial) == artifact.bytes()) break;
+                    }
+                }
                 return publishDownload(artifact, partial, target, replace);
             } catch (IOException error) {
                 throw new PatcherException("could not download " + artifact.name() + ": " + error.getMessage());
@@ -2155,7 +2236,8 @@ public final class GaiusPatcher {
             return target;
         }
 
-        private void download(Artifact artifact, Path partial, java.util.function.LongConsumer progress) throws IOException {
+        private void download(Artifact artifact, Path partial, java.util.function.LongConsumer progress,
+                              int readTimeoutMillis) throws IOException {
             long offset = Files.isRegularFile(partial) ? Files.size(partial) : 0;
             URI origin = URI.create(artifact.url());
             if (origin.getHost() == null || !(origin.getScheme().equals("https")
@@ -2167,7 +2249,7 @@ public final class GaiusPatcher {
                 var connection = (java.net.HttpURLConnection) uri.toURL().openConnection();
                 connection.setInstanceFollowRedirects(false);
                 connection.setConnectTimeout(20_000);
-                connection.setReadTimeout(30_000);
+                connection.setReadTimeout(readTimeoutMillis);
                 connection.setRequestProperty("Accept-Encoding", "identity");
                 if (offset > 0) connection.setRequestProperty("Range", "bytes=" + offset + "-");
                 try {
@@ -2443,7 +2525,41 @@ public final class GaiusPatcher {
             return Files.exists(cached, LinkOption.NOFOLLOW_LINKS) ? cached : null;
         }
 
+        Artifact shaderReleaseAsset() {
+            var shader = Json.object(Json.object(lock, "wasm"), "shader");
+            if (!shader.containsKey("distribution")) return null;
+            var distribution = Json.object(shader, "distribution");
+            String status = Json.string(distribution, "status");
+            if (status.equals("planned")) return null;
+            if (!status.equals("published")) {
+                throw new PatcherException(lockFile + ": unknown shader distribution status: " + status);
+            }
+            String manifestHash = Json.string(distribution, "manifestSha256");
+            if (!manifestHash.matches("[0-9a-f]{64}") || !manifestHash.equals(Json.string(shader, "manifestSha256"))) {
+                throw new PatcherException(lockFile + ": shader distribution build manifest SHA-256 must match the file pin");
+            }
+            Artifact pin = artifact("26.3 prebuilt shader toolchain archive", Json.object(shader, "prebuiltArchive"));
+            String url = Json.string(distribution, "archiveUrl");
+            URI uri;
+            try {
+                uri = URI.create(url);
+            } catch (IllegalArgumentException error) {
+                throw new PatcherException(lockFile + ": invalid shader distribution archiveUrl");
+            }
+            if (uri.getHost() == null || uri.getUserInfo() != null || uri.getFragment() != null
+                    || !("https".equals(uri.getScheme()) || "http".equals(uri.getScheme())
+                    && List.of("localhost", "127.0.0.1", "[::1]").contains(uri.getHost()))) {
+                throw new PatcherException(lockFile + ": invalid shader distribution archiveUrl");
+            }
+            String redirect = uri.getHost().equals("github.com") ? "release-assets.githubusercontent.com" : "";
+            return new Artifact(pin.name(), pin.file(), url, pin.sha256(), pin.bytes(), redirect);
+        }
+
         Path resolveShaderToolchain(Args args) {
+            return resolveShaderToolchain(args, false, ignored -> {});
+        }
+
+        private Path resolveShaderToolchain(Args args, boolean install, java.util.function.LongConsumer progress) {
             Path existing = shaderDirectory(args);
             if (existing != null) return existing;
             Path cached = cache.resolve("shader-toolchain");
@@ -2451,15 +2567,18 @@ public final class GaiusPatcher {
             if (!shader.containsKey("prebuiltArchive")) return null;
             Artifact pin = artifact("26.3 prebuilt shader toolchain archive", Json.object(shader, "prebuiltArchive"));
             Path source = findArtifactSource(pin.file());
-            if (source == null && !pin.url().startsWith("file:")) {
+            Artifact release = shaderReleaseAsset();
+            boolean mayDownload = release != null && install && !offline;
+            if (source == null && !pin.url().startsWith("file:") && !mayDownload) {
                 throw new PatcherException("missing " + pin.name() + " " + pin.file()
-                        + "; expected SHA-256 " + pin.sha256() + ". " + Tools.SHADER_RELEASE_HINT
+                        + "; expected SHA-256 " + pin.sha256() + ". " + (release == null ? Tools.SHADER_RELEASE_HINT
+                                : "Run tools install --only shader-toolchain --json-progress without --offline.")
                         + " Place the ZIP at " + cache.resolve(pin.file())
                         + " or supply its folder with --toolchain-dir <dir>."
                         + " For a verified unpacked copy, pass --shader-toolchain <dir>.");
             }
-            // An archive supplied by the release process is local input only.
-            Path archive = source == null ? Path.of(URI.create(pin.url())) : source;
+            Path archive = source != null ? source : pin.url().startsWith("file:") ? Path.of(URI.create(pin.url()))
+                    : ensureAt(release, cache.resolve(pin.file()), false, progress);
             verifyArtifact(pin, archive);
             createDirectories(cache);
             Set<String> expected = new LinkedHashSet<>(shaderPins().keySet());
@@ -2809,6 +2928,7 @@ public final class GaiusPatcher {
             if (!Files.isRegularFile(sourceRoot.resolve(ARTIFACT_CONTRACT_SMOKE))) {
                 throw new PatcherException("missing build input: " + sourceRoot.resolve(ARTIFACT_CONTRACT_SMOKE));
             }
+            LocalMetadata.verifyBuild(sourceRoot, version);
             Path workRoot = Locations.workRoot(args, profiles);
             ToolchainManager toolchain = new ToolchainManager(
                     sourceRoot.resolve("patcher/toolchain.lock"), args, workRoot);
@@ -2830,7 +2950,12 @@ public final class GaiusPatcher {
                             + "; see tools status --json --strict-kernel");
                 }
             }
-            Map<String, String> toolEnvironment = toolEnvironment(args, python);
+            Map<String, String> toolEnvironment = new LinkedHashMap<>(toolEnvironment(args, python));
+            if (LocalMetadata.configured() != null) {
+                toolEnvironment.put("GAIUS_LOCAL_METADATA_DIR", LocalMetadata.configured().toString());
+                toolEnvironment.put("GAIUS_USAGE_LOCK", LocalMetadata.path(sourceRoot,
+                        "port/mc/profiles/" + version + "/usage.lock").toString());
+            }
             runQuietly(() -> {
                 Terms.require(args, profiles);
                 return 0;
@@ -2852,19 +2977,14 @@ public final class GaiusPatcher {
             Path stageWork = toolRoot.resolve("port/work").resolve(version);
 
             progress("stage", "source-tree", 18, "Staging the isolated build tree");
-            stageSourceTree(sourceRoot, toolRoot, fetched, workRoot.resolve("tools"), version, prepared);
+            Path relayNodesSource = relayNodesSource(args, sourceRoot);
+            stageSourceTree(sourceRoot, toolRoot, fetched, workRoot.resolve("tools"), version, prepared, relayNodesSource);
+            toolEnvironment.put("GAIUS_RELAY_NODES_FILE", toolRoot.resolve("relay-nodes.json").toString());
             writeBuildClasspath(toolRoot, stageWork.resolve("libraries"), stageWork.resolve("classpath.txt"));
             Path buildJdkHome = prepared.stagedJdk()
                     ? toolRoot.resolve("port/work/tools/jdk-runtime") : prepared.jdkHome();
-            if (!profile.needsMappings()) {
-                copyFile(stageWork.resolve("client-original.jar"), stageWork.resolve("client-named.jar"));
-            } else {
-                progress("prepare", "remap", 27, "Remapping the local client");
-                Map<String, String> remapEnvironment = new LinkedHashMap<>(toolEnvironment);
-                remapEnvironment.put("GAIUS_VERSION_PROFILE_PATH", "versions/" + version + ".json");
-                remapEnvironment.put("GAIUS_JAVA_HOME", buildJdkHome.toString());
-                runTool(bash, toolRoot, List.of("port/scripts/remap-client.sh"), output.resolve("remap.log"), remapEnvironment);
-            }
+            progress("prepare", "remap", 27, "Preparing the named client");
+            prepareNamedClient(bash, toolRoot, version, buildJdkHome, output.resolve("remap.log"), toolEnvironment);
 
             progress("prepare", "source-patches", 38, "Applying source patches and preserving user-decompiled code");
             Args stagedArgs = copyArgs(args, "prepare", version);
@@ -2889,6 +3009,7 @@ public final class GaiusPatcher {
                     toolRoot.resolve("port/work/tools/maven-repository").toString());
             overlayEnvironment.put("GAIUS_MAVEN_OFFLINE", "true");
             overlayEnvironment.put("GAIUS_JAVA_HOME", buildJdkHome.toString());
+            overlayEnvironment.put("GAIUS_TEAVM_TARGET", "js");
             runTool(bash, toolRoot, List.of("port/scripts/build-overlays.sh"), output.resolve("overlays.log"), overlayEnvironment);
             // The repository's fixture script has a historical default path
             // under port/work. Keep that compatibility input inside the
@@ -2924,6 +3045,7 @@ public final class GaiusPatcher {
             environment.put("GAIUS_JAVA_HOME", buildJdkHome.toString());
             prepared.hostWasm().configure(toolRoot.resolve("port/work/tools/host-wasm"), environment);
             environment.put("GAIUS_WASM_HOST_TOOLS_REPORT", output.resolve("wasm-host-tools.json").toString());
+            prepareWasmInputs(bash, toolRoot, version, output, buildRoot, environment);
             runTool(bash, toolRoot, List.of("patcher/build-release-locked.sh", version), output.resolve("build.log"), environment);
 
             Path pages = buildRoot.resolve("pages-site");
@@ -3133,8 +3255,45 @@ public final class GaiusPatcher {
             }
         }
 
+        static Path relayNodesSource(Args args, Path sourceRoot) {
+            String configured = args.options.get("relay-nodes");
+            if (configured == null) configured = System.getenv("GAIUS_RELAY_NODES_FILE");
+            Path source = configured == null ? sourceRoot.resolve("relay-nodes.json")
+                    : canonicalPath(Paths.get(configured));
+            if (!Files.isRegularFile(source)) {
+                throw new PatcherException("missing relay registry input: " + source);
+            }
+            return source;
+        }
+
+        // The fixed 26.3 build uses the source-built shader ABI. The manifest pin
+        // authenticates both the permitted file list and each payload digest.
+        static void stageJsdefaultShader(Path source, Path target) {
+            Path manifest = source.resolve(SHADER_TOOLCHAIN_MANIFEST);
+            ToolchainManager.verifyFile("26.3 jsdefault shader manifest", manifest,
+                    "3faf4ae9eb0bf5b2d937759f89c3879e743a486cfc6bad4c625dcefecdbc4d3f");
+            var record = Json.asObject(Json.parse(readString(manifest)), manifest.toString());
+            var files = Json.object(record, "files");
+            createDirectories(target);
+            for (var name : files.keySet()) {
+                Path staged = target.resolve(Safe.relative(name));
+                copyFile(source.resolve(name), staged);
+                ToolchainManager.verifyFile("26.3 jsdefault shader " + name, staged,
+                        Json.string(Json.object(files, name), "sha256"));
+            }
+            copyFile(manifest, target.resolve(SHADER_TOOLCHAIN_MANIFEST));
+            ToolchainManager.verifyFile("staged 26.3 jsdefault shader manifest", target.resolve(SHADER_TOOLCHAIN_MANIFEST),
+                    "3faf4ae9eb0bf5b2d937759f89c3879e743a486cfc6bad4c625dcefecdbc4d3f");
+        }
+
         static void stageSourceTree(Path sourceRoot, Path stageRoot, Fetch.Result fetched, Path toolCache, String version,
                                     ToolchainManager.Prepared prepared) {
+            stageSourceTree(sourceRoot, stageRoot, fetched, toolCache, version, prepared,
+                    sourceRoot.resolve("relay-nodes.json"));
+        }
+
+        static void stageSourceTree(Path sourceRoot, Path stageRoot, Fetch.Result fetched, Path toolCache, String version,
+                                    ToolchainManager.Prepared prepared, Path relayNodesSource) {
             deleteTree(stageRoot);
             createDirectories(stageRoot);
             copyTree(sourceRoot.resolve("port"), stageRoot.resolve("port"), path -> {
@@ -3151,13 +3310,32 @@ public final class GaiusPatcher {
                 throw new PatcherException("missing build input: " + artifactContract);
             }
             copyFile(artifactContract, stageRoot.resolve(ARTIFACT_CONTRACT_SMOKE));
-            for (String file : List.of("VERSION", "relay-nodes.json", "NOTICE", "LICENSE")) {
+            boolean wasmgcProfile = Set.of("26.3", "26.2", "1.21.11").contains(version);
+            if (wasmgcProfile) {
+                // build-wasmgc.sh generates relay-protocol.js from the active bridge protocol table.
+                Path profile = stageRoot.resolve("port/versions").resolve(version + ".json");
+                int protocol = Json.integer(Json.asObject(Json.parse(readString(profile)), profile.toString()),
+                        "protocolVersion");
+                for (String file : List.of("package.json", "scripts/gen-protocol-ids.mjs", "dist/session-protocol.js",
+                        "dist/protocol-schema.js", "protocols/" + protocol + ".json")) {
+                    Path input = file.startsWith("protocols/")
+                            ? LocalMetadata.path(sourceRoot, "apps/bridge/" + file)
+                            : sourceRoot.resolve("apps/bridge").resolve(file);
+                    if (!Files.isRegularFile(input)) throw new PatcherException("missing build input: " + input);
+                    copyFile(input, stageRoot.resolve("apps/bridge").resolve(file));
+                }
+                // The public root NOTICE describes the source checkout. The packaged browser has its own terms.
+                stageDistributionNotice(sourceRoot, stageRoot.resolve("NOTICE"));
+            }
+            for (String file : List.of("VERSION", "NOTICE", "LICENSE")) {
+                if (file.equals("NOTICE") && wasmgcProfile) continue;
                 Path source = sourceRoot.resolve(file);
                 if (Files.isRegularFile(source)) {
                     createDirectories(stageRoot.resolve(file).getParent());
                     copyFile(source, stageRoot.resolve(file));
                 }
             }
+            copyFile(relayNodesSource, stageRoot.resolve("relay-nodes.json"));
             Path licenses = sourceRoot.resolve("LICENSES");
             if (Files.isDirectory(licenses)) {
                 copyTree(licenses, stageRoot.resolve("LICENSES"), path -> false);
@@ -3193,7 +3371,9 @@ public final class GaiusPatcher {
                     throw new UncheckedIOException(error);
                 }
             }
-            if (prepared != null && prepared.shaderToolchain() != null
+            if (version.equals("26.3") && "jsdefault-26.3".equals(System.getenv("GAIUS_SHADER_PROFILE"))) {
+                stageJsdefaultShader(toolCache.resolve("shader-jsdefault-26.3"), stageWorkRoot.resolve("tools/shader-toolchain"));
+            } else if (prepared != null && prepared.shaderToolchain() != null
                     && Files.isDirectory(prepared.shaderToolchain())) {
                 copyTree(prepared.shaderToolchain(), stageWorkRoot.resolve("tools/shader-toolchain"), path -> false);
             }
@@ -3232,6 +3412,38 @@ public final class GaiusPatcher {
                 movePath(extracted, stageWorkRoot.resolve("tools/apache-maven-" + prepared.mavenVersion()));
                 deleteTree(unpack);
             }
+        }
+
+        static void prepareNamedClient(Tools.Shell bash, Path toolRoot, String version, Path jdkHome,
+                                       Path log, Map<String, String> toolEnvironment) {
+            // Already-named clients still need the same signature and manifest normalization.
+            Map<String, String> environment = new LinkedHashMap<>(toolEnvironment);
+            environment.put("GAIUS_VERSION_PROFILE_PATH", "versions/" + version + ".json");
+            environment.put("GAIUS_JAVA_HOME", jdkHome.toString());
+            runTool(bash, toolRoot, List.of("port/scripts/remap-client.sh"), log, environment);
+        }
+
+        static void prepareWasmInputs(Tools.Shell bash, Path toolRoot, String version, Path output,
+                                      Path buildRoot, Map<String, String> release) {
+            // Resource preparation reads the JS overlay. The two Wasm roles copy a separate base overlay.
+            Map<String, String> resources = new LinkedHashMap<>(release);
+            String resourceRoot = buildRoot.resolve("js-resources").toString();
+            String resourceDist = buildRoot.resolve("js-resource-dist").toString();
+            resources.put("GAIUS_BUILD_ROOT", resourceRoot);
+            resources.put("GAIUS_DIST_DIRECTORY", resourceDist);
+            resources.put("GAIUS_TEAVM_TARGET", "js");
+            runTool(bash, toolRoot, List.of("port/scripts/prepare-wasmgc-resources.sh", version),
+                    output.resolve("wasmgc-resources.log"), resources);
+
+            release.put("GAIUS_VERSION_PROFILE_PATH", "versions/" + version + ".json");
+            release.put("GAIUS_TEAVM_TARGET", "wasmgc");
+            release.put("GAIUS_OVERLAY_DIRECTORY", buildRoot.resolve("overlays-wasmgc").toString());
+            if ("26.3".equals(version)) {
+                release.put("GAIUS_FEATURES_KERNEL", "1");
+            }
+            runTool(bash, toolRoot, List.of("port/scripts/build-overlays.sh"), output.resolve("wasmgc-overlays.log"), release);
+            release.put("GAIUS_WASMGC_RESOURCE_ROOT", resourceRoot);
+            release.put("GAIUS_WASMGC_RESOURCE_DIST", resourceDist);
         }
 
         static void writeBuildClasspath(Path toolRoot, Path libraries, Path output) {
@@ -3299,6 +3511,69 @@ public final class GaiusPatcher {
             } catch (IOException error) {
                 throw new UncheckedIOException(error);
             }
+        }
+
+        static void stageDistributionNotice(Path sourceRoot, Path target) {
+            Path bundled = sourceRoot.resolve("patcher/recipes/NOTICE.distribution");
+            if (Files.isRegularFile(bundled)) {
+                copyFile(bundled, target);
+                return;
+            }
+            Path rootNotice = sourceRoot.resolve("NOTICE");
+            if (!Files.isRegularFile(rootNotice)) {
+                throw new PatcherException("missing build input: " + rootNotice);
+            }
+            String[] src = readString(rootNotice).replace("\r\n", "\n").split("\n\n", -1);
+            if (src.length < 24 || !src[0].startsWith("Gaius\n")) {
+                copyFile(rootNotice, target);
+                return;
+            }
+            // Derive the packaged distribution NOTICE from the public root NOTICE, preserving every
+            // upstream attribution line verbatim from the checked-out NOTICE file.
+            var sections = new ArrayList<String>(20);
+            sections.add(src[0]);
+            sections.add("This distribution includes the following third-party software. The corresponding\n"
+                    + "license texts are included in LICENSES/.");
+            sections.add(noticeHead(src[5], 2) + "\nThe browser class-library overrides under port/overrides/classlib are derived\n"
+                    + "from TeaVM 0.15 sources and retain file-level Apache-2.0 notices.");
+            sections.add(noticeHead(src[6], 2) + "\nThe Harmony-derived collection portions retain their source notices.");
+            sections.add(noticeHead(src[7], 2) + "\nThe browser overrides of UnsafeAllocator and SqlTypesSupport are derived from\n"
+                    + "Gson and retain the attribution in their source headers.");
+            sections.add(noticeHead(src[8], 2) + "\nThe browser helper override is derived from SLF4J.");
+            sections.add(noticeHead(src[9], 2) + "\nThe browser Columns helper is derived from jopt-simple.");
+            sections.add(noticeHead(src[10], 2) + "\nThe browser replacement classes and the BrowserMemoryBackend UTF-8 encoder\n"
+                    + "retain LWJGL attribution in their source headers.");
+            sections.add(noticeHead(src[11], 2) + "\nThe browser LogUtils replacement retains its source attribution.");
+            sections.add(noticeHead(src[13], 1) + "\nThe browser shader toolchain includes a WebAssembly build of shaderc.");
+            sections.add("glslang — BSD-3-Clause\nThe shaderc build includes glslang sources.");
+            sections.add(noticeHead(src[15], 1) + "\nThe shaderc build includes SPIRV-Tools sources.");
+            sections.add(noticeHead(src[16], 2) + "\nThe shader toolchain includes the Khronos SPIR-V header definitions.");
+            sections.add("SPIRV-Cross — Apache-2.0\nThe browser shader toolchain includes a WebAssembly build of SPIRV-Cross.");
+            sections.add(noticeHead(src[18], 2) + "\nThe Java overlay uses JZlib 1.1.3.");
+            sections.add(noticeHead(src[19], 2) + "\nThe client profiles use ICU4J data and classes under the Unicode license.");
+            sections.add("Rust WebAssembly runtime dependencies\n"
+                    + "The following registry crates occur in the normal wasm32 dependency graphs of\n"
+                    + "the gaius-light-wasm, gaius-mesher-wasm, gaius-noise-wasm, gaius-png-wasm,\n"
+                    + "gaius-worldgen-wasm, and gaius-shaderxlat-wasm packages. Versions and license\n"
+                    + "expressions are recorded from port/native/Cargo.lock and the cached crate\n"
+                    + "manifests used by the build.");
+            sections.add(src[21]);
+            sections.add(src[22]);
+            sections.add(src[23]);
+            try {
+                createDirectories(target.getParent());
+                Files.writeString(target, String.join("\n\n", sections), java.nio.charset.StandardCharsets.UTF_8);
+            } catch (IOException error) {
+                throw new UncheckedIOException(error);
+            }
+        }
+
+        static String noticeHead(String section, int count) {
+            String[] lines = section.split("\n", -1);
+            if (lines.length < count) {
+                throw new PatcherException("unexpected NOTICE section layout");
+            }
+            return String.join("\n", java.util.Arrays.copyOf(lines, count));
         }
 
         static void copyFile(Path source, Path target) {
@@ -3556,6 +3831,7 @@ public final class GaiusPatcher {
             checkMetadata("toolchain.lock SHA-256", toolchainHash, lockHash(patcher));
             checkStagedLock(output, toolchainHash);
             String game = gameVersion(profiles, manifest, "gameVersion");
+            LocalMetadata.verifyBuild(Locations.sourceRoot(profiles), game);
             if (!Files.notExists(output.resolve(BUILD_HASHES), LinkOption.NOFOLLOW_LINKS)) {
                 checkMetadata("game version", game, gameVersion(profiles, readBuildHashes(output), "version"));
             }
@@ -4752,6 +5028,7 @@ public final class GaiusPatcher {
                         StandardCharsets.UTF_8);
                 Files.writeString(source.resolve("NOTICE"), "synthetic notice\n", StandardCharsets.UTF_8);
                 Files.writeString(source.resolve("LICENSE"), "synthetic license\n", StandardCharsets.UTF_8);
+                Files.writeString(source.resolve("relay-nodes.json"), "{\"nodes\":[]}\r\n", StandardCharsets.UTF_8);
                 Files.writeString(source.resolve("LICENSES/MIT.txt"), "synthetic third-party license\n",
                         StandardCharsets.UTF_8);
                 Build.BuildSettings noSettings = Build.BuildSettings.fromArgs(
@@ -4807,7 +5084,14 @@ public final class GaiusPatcher {
                 Files.writeString(fetchedLibrary.resolveSibling("leftover.jar"), "stale library\n");
                 Files.writeString(fetched.resolve("client-named.jar"), "stale derivative\n");
                 Fetch.Result fetchedResult = new Fetch.Result(fetched, List.of(fetchedLibrary));
-                Build.stageSourceTree(source, staged, fetchedResult, stageFixture.resolve("missing-tools"), "test", null);
+                Path relayOverride = stageFixture.resolve("relay-override.json");
+                byte[] relayBytes = (" {\"kind\":\"gaius-relay-registry\",\"protocolVersion\":1,"
+                        + "\"nodes\":[]}\r\n").getBytes(StandardCharsets.UTF_8);
+                Files.write(relayOverride, relayBytes);
+                Args relayArgs = Args.parse(new String[] {"build", "26.3", "--relay-nodes", relayOverride.toString()});
+                check("build parses the explicit relay registry path", relayOverride.toString().equals(relayArgs.options.get("relay-nodes")));
+                Build.stageSourceTree(source, staged, fetchedResult, stageFixture.resolve("missing-tools"), "test", null, relayOverride);
+                check("build stages the relay registry byte-for-byte", java.util.Arrays.equals(relayBytes, Files.readAllBytes(staged.resolve("relay-nodes.json"))));
                 check("build stage copies license inputs",
                         Files.readString(staged.resolve("NOTICE")).equals("synthetic notice\n")
                         && Files.readString(staged.resolve("LICENSE")).equals("synthetic license\n")
@@ -5077,7 +5361,7 @@ public final class GaiusPatcher {
         static final Set<String> VALUE_OPTIONS =
                 Set.of("minecraft-dir", "profiles", "work", "work-root", "mappings", "decompiler",
                         "source-patches", "into", "out", "shader-toolchain", "toolchain-dir", "quality",
-                        "render-distance", "backend", "resource-pack", "manifest", "only");
+                        "render-distance", "backend", "resource-pack", "manifest", "only", "relay-nodes");
 
         static Args parse(String[] argv) {
             Args args = new Args();

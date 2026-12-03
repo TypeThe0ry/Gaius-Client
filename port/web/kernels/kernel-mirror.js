@@ -3,8 +3,8 @@
 
   const FAMILIES = Object.freeze({
     noise_points: "noise", load_model_table: "mesher", mesh_section: "mesher",
-    light_column: "light", load_generator: "worldgen", biomes: "worldgen",
-    terrain: "worldgen", surface: "worldgen", shader_xlat: "shaderxlat", shader_link: "shaderxlat",
+    light_column: "light", load_generator: "worldgen", load_features: "worldgen", biomes: "worldgen",
+    terrain: "worldgen", surface: "worldgen", features: "worldgen", shader_xlat: "shaderxlat", shader_link: "shaderxlat",
   });
   let expectedProfile = null;
 
@@ -28,7 +28,9 @@
 
   function allowed(kind, kernel, profile) {
     const name = family(kind);
-    return !!name && (!kernel || name === kernel) && enabled(name, profile);
+    // FEATURES shares the worldgen module, but its vanilla mirror has a separate approval.
+    return !!name && (!kernel || name === kernel) && enabled(name, profile)
+      && (!(kind === "load_features" || kind === "features") || enabled("features", profile));
   }
 
   global.GaiusKernelMirror = Object.freeze({bind, enabled, family, allowed});

@@ -132,6 +132,38 @@ public final class JsArrays {
         throw noLinearMemory();
     }
 
+    public static void putInt32(int address, int value) {
+        throw noLinearMemory();
+    }
+
+    public static int getInt32(int address) {
+        throw noLinearMemory();
+    }
+
+    public static void writeInt8At(int address, byte[] array, int offset, int count) {
+        throw noLinearMemory();
+    }
+
+    public static void writeInt16At(int address, short[] array, int offset, int count) {
+        throw noLinearMemory();
+    }
+
+    public static void writeInt32At(int address, int[] array, int offset, int count) {
+        throw noLinearMemory();
+    }
+
+    public static void writeFloat32At(int address, float[] array, int offset, int count) {
+        throw noLinearMemory();
+    }
+
+    public static void readInt8At(int address, byte[] array, int offset, int count) {
+        throw noLinearMemory();
+    }
+
+    public static int allocAligned8(int byteCount) {
+        throw noLinearMemory();
+    }
+
     private static UnsupportedOperationException noLinearMemory() {
         return new UnsupportedOperationException(
                 "The JavaScript target has no linear memory; use the zero-copy views");

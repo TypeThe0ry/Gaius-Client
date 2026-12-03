@@ -1,0 +1,29 @@
+gaius-source-patch 2
+base b842a26dbfd67eb2274091236777b9fea62504168991a6a1d577a61ac634303c
+result 1e320634aea35cdfbe346f2aaa03aed8492daae3b96a4b7533eb8d4d2b38634a
+@@ 3 0
++import static dev.gaius.tools.patches.support.ClientPatchSupport.jarHasClass;
+@@ 10 0
++import dev.gaius.tools.patches.platform.ClockPatches;
+@@ 55 0
++        PatchRegistry.run("MinecraftClientPatcher.patchBrowserModelDependencySchedulerExactClock",
++                "REQUIRED wasmgc", () -> {
++                    String owner = "net/minecraft/client/resources/model/BrowserModelDependencyScheduler";
++                    if (jarHasClass(args[0], owner)) {
++                        ClockPatches.patchBrowserModelDependencySchedulerExactClock(
++                                args[0], root.resolve(owner + ".class"));
+~485 20
++                        PatchRegistry.dropped(
++                                "MinecraftClientPatcher.patchBrowserModelDependencySchedulerExactClock",
++                                args[0], owner + ".class");
+~29 20
+~400 16
+@@ 85 3
+@@ 98 11
++        PatchRegistry.run("MinecraftClientPatcher.patchConnectScreenBrowserRecovery", "REQUIRED js wasmgc", () -> NetworkPatches.patchConnectScreenBrowserRecovery(args[0], root.resolve(
+@@ 397 4
++        PatchRegistry.run("MinecraftClientPatcher.patchJoinMultiplayerScreenRelays", "FEATURE js wasmgc", () -> NetworkPatches.patchJoinMultiplayerScreenRelays(args[0], root.resolve(
++                "net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen.class")));
+@@ 483 2
++                    "net/minecraft/client/renderer/SectionOcclusionGraph.class")));
+@@ 533 1

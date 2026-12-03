@@ -11,6 +11,8 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 native-host = []
+features-kernel = ["gaius-worldgen/features-kernel"]
+host-math = ["gaius-worldgen/host-math"]
 
 [dependencies]
 gaius-kernel-abi.workspace = true

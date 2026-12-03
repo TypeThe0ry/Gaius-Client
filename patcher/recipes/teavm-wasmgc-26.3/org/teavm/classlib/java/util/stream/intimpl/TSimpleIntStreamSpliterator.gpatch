@@ -1,0 +1,18 @@
+gaius-source-patch 2
+base b2ba4310e2ca92013557f4bd8376eaae9da573646a05e99fcce12c00c1d7dafb
+result cfa2fc07d35ff2467cabf9da85c90e6c8c7189a9bb569dd4b18818f137663821
+@@ 1 1
++ *  Copyright Alexey Andreev (TeaVM).
+@@ 14 0
+=2 1
++ *  Modified for Gaius: Corrected tryAdvance to report only delivered elements.
+@@ 15 0
+=16 1
+@@ 20 0
++/**
++ * TeaVM 0.15's spliterator of an IntStream, with tryAdvance() returning whether it passed an
++ * element to the action (TeaVM returned true also from the call that found the stream exhausted);
++ * see TSimpleStreamSpliterator.
+=14 1
+@@ 50 1
++        return foundItems;

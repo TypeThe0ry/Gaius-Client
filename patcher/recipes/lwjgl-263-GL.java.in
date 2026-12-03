@@ -1,0 +1,66 @@
+/*
+ * Copyright (c) LWJGL
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Derived from the LWJGL GL API.
+ * Modified for Gaius: create capabilities through the browser renderer.
+ */
+
+package org.lwjgl.opengl;
+
+import org.lwjgl.system.FunctionProvider;
+
+/** Browser replacement for LWJGL's native OpenGL loader. */
+public final class GL {
+    private static GLCapabilities capabilities;
+
+    @constructor@
+
+    @method initialize()@ {
+    }
+
+    @method create()@ {
+        BrowserOpenGL.initialize();
+    }
+
+    @method create(String libraryName)@ {
+        create();
+    }
+
+    @method create(FunctionProvider provider)@ {
+        create();
+    }
+
+    @method destroy()@ {
+        capabilities = null;
+    }
+
+    @method setCapabilities(GLCapabilities value)@ {
+        capabilities = value;
+    }
+
+    @method getCapabilities()@ {
+        if (capabilities == null) {
+            capabilities = createCapabilities();
+        }
+        return capabilities;
+    }
+
+    @method getFunctionProvider()@ {
+        return null;
+    }
+
+    @method createCapabilities()@ {
+        BrowserOpenGL.initialize();
+        capabilities = new GLCapabilities();
+        return capabilities;
+    }
+
+    @method createCapabilities(boolean forwardCompatible)@ {
+        return createCapabilities();
+    }
+
+    @method getICD()@ {
+        return getCapabilities();
+    }
+}

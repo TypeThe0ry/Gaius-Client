@@ -1,0 +1,21 @@
+/*
+ * LWJGL ABI, BSD-3-Clause.
+ * Gaius browser device enumeration.
+ */
+package org.lwjgl.openal;
+
+import java.util.Collections;
+import java.util.List;
+
+/**
+ * The browser owns the device selection and exposes no desktop device names.
+ */
+public final class ALUtil {
+
+    private ALUtil() {
+    }
+
+    @getStringList(long device, int property)@ {
+        return Collections.emptyList();
+    }
+}

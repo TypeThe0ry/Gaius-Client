@@ -1,0 +1,69 @@
+/*
+ * LWJGL ABI, BSD-3-Clause.
+ * Gaius browser OpenAL adapter.
+ *
+ * The process and thread contexts share the browser function provider.
+ * Capabilities are created on first use.
+ */
+package org.lwjgl.openal;
+
+import java.util.function.IntFunction;
+import org.lwjgl.PointerBuffer;
+
+/** Browser audio context for AL. */
+public final class AL {
+    private static ALCapabilities processCaps;
+    private static final ThreadLocal<ALCapabilities> capabilitiesTLS = new ThreadLocal<>();
+
+    private AL() {
+    }
+
+    @init()@ {
+        if (processCaps == null) {
+            processCaps = createCapabilities(ALC.getCapabilities());
+        }
+    }
+
+    @destroy()@ {
+        capabilitiesTLS.remove();
+        processCaps = null;
+    }
+
+    @setCurrentProcess(ALCapabilities caps)@ {
+        processCaps = caps;
+    }
+
+    @setCurrentThread(ALCapabilities caps)@ {
+        capabilitiesTLS.set(caps);
+    }
+
+    @getCapabilities()@ {
+        ALCapabilities current = capabilitiesTLS.get();
+        if (current != null) {
+            return current;
+        }
+        if (processCaps == null) {
+            processCaps = createCapabilities(ALC.getCapabilities());
+        }
+        return processCaps;
+    }
+
+    @createCapabilities(ALCCapabilities device)@ {
+        return createCapabilities(device, BrowserOpenAL.POINTER_BUFFER_FACTORY);
+    }
+
+    // The caller may supply its own pointer buffer allocator. Otherwise the
+    // browser bridge allocates the capability table on the linear heap.
+    @createCapabilities(ALCCapabilities device, IntFunction<PointerBuffer> allocate)@ {
+        // Select the allocator once for this table.
+        IntFunction<PointerBuffer> factory = allocate == null ? BrowserOpenAL.POINTER_BUFFER_FACTORY : allocate;
+        return new ALCapabilities(BrowserOpenAL.FUNCTION_PROVIDER,
+                BrowserOpenAL.AL_EXTENSIONS,
+                factory);
+    }
+
+    // The dispatch table follows the active AL context.
+    @getICD()@ {
+        return getCapabilities();
+    }
+}

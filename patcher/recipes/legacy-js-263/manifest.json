@@ -1,0 +1,228 @@
+{
+  "format": 1,
+  "sourceTree": "52b00b41f863743f674a38b8c8ff358bfa646fa438e5cd2550cfea5f53ef122d",
+  "resultTree": "3ba7b4d0f8390c56a2c9ce5827199bb323da1691927dd09b0acd030ba07735f2",
+  "files": [
+    {
+      "path": "port/gpu/webgpu-core/src/main/java/dev/gaius/gpu/webgpu/CommandStream.java",
+      "before": null,
+      "after": "d84046e97b929c2a21c12d3b41ac277d65c19ea621b8018ff7516769fa9f43b4",
+      "edit": "edits/CommandStream.gpatch",
+      "editSha256": "c8b02ca05dbd629e367152793f3819b088575a0ce178a8e2d140015bb889b723"
+    },
+    {
+      "path": "port/gpu/webgpu-core/src/main/java/dev/gaius/gpu/webgpu/CoreDevice.java",
+      "before": "72e7502e771790b9968551a299c03af72b2fe15bf8ce6b8dcadf5b2b2a353e27",
+      "after": "ca46b97fa97d4f5646f42c62d5d83c2de9021d3fd794100b45b8b82e1c16ce5d",
+      "edit": "edits/CoreDevice.gpatch",
+      "editSha256": "ce854a26cedc7134123421f81466d7dfc4e8e36d45cd8917ac0395a34eb05a3f"
+    },
+    {
+      "path": "port/gpu/webgpu-core/src/main/java/dev/gaius/gpu/webgpu/CoreEncoder.java",
+      "before": "9f30c9cb329a674615fdd271519b1b895227c53747618496b1212bb9c0842a82",
+      "after": "d7decdee1274322e7486cd260e2be45d22f4770f558c891b53401c940c2d2415",
+      "edit": "edits/CoreEncoder.gpatch",
+      "editSha256": "6d819d7987d927f8bda2a7bd9bb1cb42131626c9dc5e95f043ee40a7711e52a0"
+    },
+    {
+      "path": "port/gpu/webgpu-core/src/main/java/dev/gaius/gpu/webgpu/CoreFence.java",
+      "before": "f8f9c85b5c3d5a29f9fceaf403acea0d58d5b32719003389876e50c2006dbf72",
+      "after": "ae2a2e28b04f3b328a2da4d9f0d5a97cbf5383e6afa9855a4b318fdcb749735a",
+      "edit": "edits/CoreFence.gpatch",
+      "editSha256": "c5a91838c8d64c3821ac762c3c2c8ea363a0606529f14230b516f5fce65ace77"
+    },
+    {
+      "path": "port/gpu/webgpu-core/src/main/java/dev/gaius/gpu/webgpu/CorePipeline.java",
+      "before": "0942c4e12d673820420ac465d9dae50e76c67a41580a7073420e222d5bd5e5fc",
+      "after": "f651d42f85f4998f00369a9a3d2756fe266fae6528538278fca1a00930765ca7",
+      "edit": "edits/CorePipeline.gpatch",
+      "editSha256": "6e4a19249a00556c0fca862e511469a482b9d01e34caa4cd4e037e50bfb1ef9b"
+    },
+    {
+      "path": "port/gpu/webgpu-core/src/main/java/dev/gaius/gpu/webgpu/GpuCommandStreamLayout.java",
+      "before": null,
+      "after": "33de97d9622151d4e8e780365e666e8f341114b4477f8491f86ba6682a31ae03",
+      "edit": "edits/GpuCommandStreamLayout.gpatch",
+      "editSha256": "b84ed25867fa2fd5a6f535f7d675e35df6862ffdfd667f737fcad0bba1826aa3"
+    },
+    {
+      "path": "port/gpu/webgpu-core/src/main/java/dev/gaius/gpu/webgpu/TransientArena.java",
+      "before": "37c79ec1525d814e9981e532ce8f8d3051ad54da14fc0c106e8fb694154ef9e7",
+      "after": "cc953059469c53c79060fa3c15a351953f1211e00f13b3729b2aac958c625afb",
+      "edit": "edits/TransientArena.gpatch",
+      "editSha256": "c26ac495793ebde1317404b3e993522d10e92eefdd1238ee33d0e343cd9b1f1f"
+    },
+    {
+      "path": "port/gpu/webgpu-core/src/main/java/dev/gaius/gpu/webgpu/WebGpuGlue.java",
+      "before": "4321124ced96af37daaf5f4410a371fff0191cc0120f64ac0df2870675a30031",
+      "after": "b15897f81152d488e0e2ed0e1a1da1e9ae63cf88369486126401a6b1e0fcce8b",
+      "edit": "edits/WebGpuGlue.gpatch",
+      "editSha256": "621df0aea051e79a4ec34aaca0036ef18e6e76a93addd03a54556e752ceb69c3"
+    },
+    {
+      "path": "port/mc/profiles/26.3/patch-manifest.js.json",
+      "before": "f0981417c97f07e54f03469e3dac6f8f1752b0e96a008679c45a32ecddcdcd48",
+      "after": "84aaee51deb30fb9e728fa8b565c712b8a088e9910134872a11ebdb4b2ae20d1",
+      "edit": "edits/patch-manifest.js.gpatch",
+      "editSha256": "94aa845220ec141dc7e06c7964b98d38b27f7b5593d8f074b5e15587f226ecd5"
+    },
+    {
+      "path": "port/mc/seams/renderpearl-1/src/main/java/dev/gaius/mc/seams/renderpearl1/RpDevice.java",
+      "before": "27749525c0041bcb734a8ab032beea202fe6b6c2b48a22aed258d92255c1d67e",
+      "after": "65c9d3e3be3a01de69b869e27f78c451e08a9ea67bce8d1694eadd05d41e5814",
+      "edit": "edits/RpDevice.gpatch",
+      "editSha256": "d262c4450597879865e81c73d21c64439531580e9a875db882757da882a172ec"
+    },
+    {
+      "path": "port/mc/shared/renderpearl-1/client/java/dev/gaius/browser/BrowserChunkDrawCache.java",
+      "before": "d86954a273e39472330862ff2c92a45afe2d5f2b197bb50e10fcd680b5660460",
+      "after": null
+    },
+    {
+      "path": "port/overrides/classlib/src/main/java/dev/gaius/browser/HostClock.java",
+      "before": "3fc3391b2d6985977e1fbde1606fa8f4882cf0ce18fc3fd7371bb718975b56ba",
+      "after": "90d7a2b1d513cac3494636c4ec5e749af3bccd6b4caf84cbaf68bab3da227657",
+      "edit": "edits/HostClock.gpatch",
+      "editSha256": "a178cb3b40dd944437e613ebaa5c9d9b08da2be83b30337321477b45f80b32df"
+    },
+    {
+      "path": "port/overrides/classlib/src/main/java/dev/gaius/browser/JsArrays.java",
+      "before": "5c3231be2bdd4acaf2d2a066ca0f4a83d9c8def83cc8ffeb4ef82a12c38bacb3",
+      "after": "344cbf01b698d5630a7e25c61247ce039dfc5645ba5f6e0f7c66356b16dfffd2",
+      "edit": "edits/JsArrays.gpatch",
+      "editSha256": "67cfabcaf0439e7b10ba327a1b08c40fda0b5c9f151c04d39a200c15bd195c4a"
+    },
+    {
+      "path": "port/overrides/classlib/src/main/java/dev/gaius/browser/JsBatch.java",
+      "before": "dae9d3a325085ca454c368f4fab60829ea6413ea5da1b70b6df84060a44aa355",
+      "after": null
+    },
+    {
+      "path": "port/overrides/libraries/lwjgl-glfw/src/main/java/org/lwjgl/glfw/BrowserGlfw.java",
+      "before": "3035a9d91abacb9752bbc7456ab37b1ed9e9e57b6f6f2af1262a697f0ce0bb8e",
+      "after": "d01d841c2fa7fb044a412979b7b410e46dc34ebfeccfaaf3427fbd8f472626d7",
+      "edit": "edits/BrowserGlfw.gpatch",
+      "editSha256": "9555d1169d5da7f20af79a4b13f64f29a68763a044c80a3bfc42356356143008"
+    },
+    {
+      "path": "port/overrides/libraries/lwjgl-openal/src/main/java/org/lwjgl/openal/BrowserOpenAL.java",
+      "before": "4f53d3a93e62815e3b45a6840c95f2f84ff04e99f77cabf4be814832d93e1acc",
+      "after": "5b1c62ef5182b8829e639fd71d2ac08302f618ecbe6aca0c72af29ed464f86d9",
+      "edit": "edits/BrowserOpenAL.gpatch",
+      "editSha256": "30ad049e2e450c21766756b1008772bbc544c1f6601232c7fd2f4c4621c5649a"
+    },
+    {
+      "path": "port/overrides/libraries/lwjgl-sdl/src/main/java/org/lwjgl/sdl/BrowserSdl.java",
+      "before": "b4a9767bf0133acac3c5bdaab13fc6765280658148012525162dd7b3453e87de",
+      "after": "8fade709e5d1ddcb1f07ed2295fcbc087cdb98366b34a663e8d77a71871137c8",
+      "edit": "edits/BrowserSdl.gpatch",
+      "editSha256": "33649e79456f2335ec1f020285ca21d8abea0f3d54697ea1a4a5558eea022106"
+    },
+    {
+      "path": "port/overrides/libraries/lwjgl-sdl/src/main/java/org/lwjgl/sdl/BrowserSdlDom.java",
+      "before": "b8b5894b612e85ade4421cf789f405ecd451522f1fadb4a4df02b47dfb02d75c",
+      "after": "469f2a0c502d3cc1e95567769735e112d0dfa6bfb8a94b863b7195547c2bbcf3",
+      "edit": "edits/BrowserSdlDom.gpatch",
+      "editSha256": "9f8a4281d762cca5ddf48bd4fcbda67147d0ad08d50b24060f85980286d851b7"
+    },
+    {
+      "path": "port/overrides/libraries/netty-transport/src/main/java/io/netty/channel/browser/BrowserRelayRaceHelpers.java",
+      "before": "29281cd014ab2c0a05a5b385c5a815e58a1708840455fb9f96c8fae399a422a1",
+      "after": null
+    },
+    {
+      "path": "port/overrides/libraries/netty-transport/src/main/java/io/netty/channel/browser/BrowserWebSocketChannel.java",
+      "before": "d6b793a85e25a01aaa63aeb5edadff2e9a54e4f1ed4a3f8183ca472219557d4e",
+      "after": "d0412018e78e63cca54e48ed128161226d33ba8e92da932d68a6d2d9231fa0bc",
+      "edit": "edits/BrowserWebSocketChannel.gpatch",
+      "editSha256": "992411477601db477d01c1cdddbc9130090e4f47417abe857770e70610885052"
+    },
+    {
+      "path": "port/tools/src/main/java/dev/gaius/tools/Minecraft263BrowserPatcher.java",
+      "before": "242d08483d0ad4de47893e3699534a3a240cf0a78d54dc65b5668882c72e0d46",
+      "after": "f5a713641995b1d0c023e01bb3449071651b3a985439e0fab83a61a35fb655ba",
+      "edit": "edits/Minecraft263BrowserPatcher.gpatch",
+      "editSha256": "a7ad6b56330e6713e50b644d69ecc3730ac557ead7445e89fe47d1b711573457"
+    },
+    {
+      "path": "port/tools/src/main/java/dev/gaius/tools/MinecraftClientPatcher.java",
+      "before": "b842a26dbfd67eb2274091236777b9fea62504168991a6a1d577a61ac634303c",
+      "after": "1e320634aea35cdfbe346f2aaa03aed8492daae3b96a4b7533eb8d4d2b38634a",
+      "edit": "edits/MinecraftClientPatcher.gpatch",
+      "editSha256": "9d1f9f4f2efa0f4c5b8a6578991d087278d6d6671f42f9cba81479430664c7e9"
+    },
+    {
+      "path": "port/tools/src/main/java/dev/gaius/tools/TeaVMClasslibPatcher.java",
+      "before": "8abd2581c6d64df0a951769bc842ac03a758d789820bf356db27615c8dd2767e",
+      "after": "6136d20be19a0a152fc29d404997f9c5b45bada6e50e4e40f4d22f51be200f3a",
+      "edit": "edits/TeaVMClasslibPatcher.gpatch",
+      "editSha256": "ede9ebdd8aeacdea1409fbc0aff876a421918dbd5c4bc1ab4f1f717a4c35fdb9"
+    },
+    {
+      "path": "port/tools/src/main/java/dev/gaius/tools/TeaVMCoreBrowserPatcher.java",
+      "before": "7668e5c64206da77a4e87b5f9252d521414dd11667918796df6f2699ddaa3804",
+      "after": "653c8c137707cf20f4ebb58f0761760dc79ca34c4a5f695a99f619ad382711b9",
+      "edit": "edits/TeaVMCoreBrowserPatcher.gpatch",
+      "editSha256": "99cc70755161ef411e5b4669b47cd9999a3e7d8e37445a002ce615d8a514c666"
+    },
+    {
+      "path": "port/tools/src/main/java/dev/gaius/tools/patches/network/NetworkPatches.java",
+      "before": "098e7bfd3946fc47ea53afa875d014eba821f0b3a68b363f69166da6c4074969",
+      "after": "c517e63154957e993dafdc42ab8879c8ca5c04bd87cd5d250983fbc813ee3226",
+      "edit": "edits/NetworkPatches.gpatch",
+      "editSha256": "408fd283e584fa270d208d3b82b53756a4772a590d97e15c5237c93547e9c726"
+    },
+    {
+      "path": "port/tools/src/main/java/dev/gaius/tools/patches/platform/ClockPatches.java",
+      "before": null,
+      "after": "8caa085bed90bba23c054affe2197ee8bc8b13b1de52563a2c87912b156fdcfa",
+      "edit": "edits/ClockPatches.gpatch",
+      "editSha256": "f7a39ab67071abf21a237cf76e6310782c69cecc029f10f86a627c2bab906179"
+    },
+    {
+      "path": "port/tools/src/main/java/dev/gaius/tools/patches/render/ChunkDrawDescriptorPatches.java",
+      "before": "9de7dee161b71c8ce296bc052f901433cdfb5c59a4a696b1071d811f157dd532",
+      "after": null
+    },
+    {
+      "path": "port/tools/src/main/java/dev/gaius/tools/patches/render/ExtractDrawPatches.java",
+      "before": null,
+      "after": "bf4483eb9c6c4e42256f73c148de8bdbf8f7dd654b022ac882f66d7888dce76c",
+      "edit": "edits/ExtractDrawPatches.gpatch",
+      "editSha256": "3c09795a5d70374a3e75ed1dda9758f1396f1468262465648c9480af2841f029"
+    },
+    {
+      "path": "port/tools/src/main/java/dev/gaius/tools/patches/render/RenderPatches.java",
+      "before": "4f796dca598df53006f4cb3df46986df26b1c66b299090d5155e4ddd9adcc41e",
+      "after": "9b23db7daa607bf1ad8e13a351cd293c9f3e3666a85f26db6d710335e1bdf3a2",
+      "edit": "edits/RenderPatches.gpatch",
+      "editSha256": "611b3b4689316b197d292862159d0ae9a51a8f0a2fdb7725111dd15e2d27d8ea"
+    },
+    {
+      "path": "port/tools/src/main/java/dev/gaius/tools/patches/render/RenderpearlTerrainPatches.java",
+      "before": "0215c172bea7c6ab35d0201e21e42a1d62c68c15ce17b55480c8e3b884e41acb",
+      "after": "91133b505a06965da1279481c4125b5a66a679388e7e1b74006eb5745592f85f",
+      "edit": "edits/RenderpearlTerrainPatches.gpatch",
+      "editSha256": "07762a31dc8cb6e5961ee46351483a3aa204c3f7c99fb4c129f52a4e17c39b83"
+    },
+    {
+      "path": "port/tools/src/main/java/dev/gaius/tools/patches/render/SectionOcclusionLookupPatch.java",
+      "before": "6eb88b7a9ceb060488113783f0e53fe54121be18a563861cfe6835af5eb0a2fd",
+      "after": null
+    },
+    {
+      "path": "port/tools/src/main/java/dev/gaius/tools/patches/ui/UiPatches.java",
+      "before": "6bc033f0e7f6de4b9591dc6cc07ad4a60f53aea6f35e570f72c21f3e27685941",
+      "after": "9b1601211d32cb8b6e67005ce5da4de1dd19c9ef2cdf0957a89f67bd8f0e01c3",
+      "edit": "edits/UiPatches.gpatch",
+      "editSha256": "40a1f76c6a11e5a163dd50ee2af34044aebbb36b2c5800a22ca2a7ad0eb7f1ac"
+    },
+    {
+      "path": "port/tools/src/main/java/dev/gaius/tools/runtime/GaiusTeaVMOptions.java",
+      "before": "19b72b44c6cab1278b004d701712b53506cd868f2c6763424969c17a9f37a871",
+      "after": "0fe99ee2015e2469368848734b4d418dcf0039e6a8b3ac3ab24f5641e7b3a050",
+      "edit": "edits/GaiusTeaVMOptions.gpatch",
+      "editSha256": "2b2258f2430463479d33dd22497b2755634898ba5c7a6fc561c8f513e2ef2c75"
+    }
+  ]
+}

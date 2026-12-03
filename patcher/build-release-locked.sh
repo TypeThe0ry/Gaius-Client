@@ -54,10 +54,27 @@ clang() {
     linker="$(cygpath -m "$linker")" || return
     output="$(cygpath -m "$output")" || return
   fi
-  LD_LIBRARY_PATH="${GAIUS_LLVM_LIBRARY_DIR:-}" "$GAIUS_CLANG" --no-default-config \
-    --no-wasm-opt "-fuse-ld=$linker" -Wl,--keep-section=target_features "$@" || return
+  local -a driver=("$GAIUS_CLANG" --no-default-config --no-wasm-opt "-fuse-ld=$linker")
+  if [[ "$GAIUS_VERSION_PROFILE_PATH" =~ ^versions/(26\.3|26\.2|1\.21\.11)\.json$ && "$output" == */gaius-hotpath.wasm ]]; then
+    # The WasmGC portables embed the stripped LLD output directly.
+    LD_LIBRARY_PATH="${GAIUS_LLVM_LIBRARY_DIR:-}" "${driver[@]}" "$@"
+    return
+  fi
+  LD_LIBRARY_PATH="${GAIUS_LLVM_LIBRARY_DIR:-}" "${driver[@]}" -Wl,--keep-section=target_features "$@" || return
   "$GAIUS_WASM_OPT" "$output" -O3 -o "$output"
 }
 export -f clang
 export GAIUS_SKIP_WASM_HOTPATH=false GAIUS_REQUIRE_WASM_HOTPATH=true
+case "$profile" in
+  26.3|26.2|1.21.11)
+    # A native Python on Windows need not preserve exported Bash functions.
+    # Reestablish the pinned driver in this shell for the client hotpath.
+    if [[ "${2:-}" == --hotpath-only ]]; then
+      exec bash "$root/port/scripts/build-wasm-hotpath.sh"
+    fi
+    shell="$BASH"
+    if command -v cygpath >/dev/null 2>&1; then shell="$(cygpath -am "$shell")"; fi
+    exec bash "$root/port/scripts/run-python.sh" "$root/patcher/recipes/wasmgc-26.3.py" "$shell" "$profile"
+    ;;
+esac
 exec bash "$root/port/scripts/build-version-release.sh" "$profile"

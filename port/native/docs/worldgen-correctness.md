@@ -72,7 +72,7 @@ The existing worldgen mirror watch set already includes `LevelChunkSection.fillB
 | `patchWorldGenRegionBrowserLastChunk` | the last `getChunk(x, z)` answer (x, z, chunk) | the region's `StaticCache2D<ChunkAccess>` is filled by the constructor and never written again (proved: the only `cache` write is in `<init>`), so a returning call is a function of (x, z); a throwing call stores nothing | the table holds `GenerationChunkHolder`s read per call (26.2, 1.21.11: declared `patchkitNotApplicable`); a region used by two threads at once |
 | `patchMultiNoiseBiomeSourceBrowserCachedParameters` | `MultiNoiseBiomeSource.parameters()` | `Either.map(identity, holder -> holder.value().parameters())` of a final `Either`, the preset's `parameters` is a final field; a call that throws (unbound holder) stores nothing | a bound preset holder is rebound while the source is in use |
 
-Checks: `node port/scripts/mc1-hotpath-parity.mjs [--patched <patched client jar>]` (vanilla and patched variants of the three classes fed the same objects, plus a tag-membership digest in a vanilla and a patched class-loader universe) and `node port/scripts/worldgen-seed-parity.mjs --patched <patched client jar>`, which now takes the three patched classes into its patched run. Measured estimates are in `codex/out/chunkload/MC1-REPORT.md`.
+Checks: `node port/scripts/mc1-hotpath-parity.mjs [--patched <patched client jar>]` (vanilla and patched variants of the three classes fed the same objects, plus a tag-membership digest in a vanilla and a patched class-loader universe) and `node port/scripts/worldgen-seed-parity.mjs --patched <patched client jar>`, which now takes the three patched classes into its patched run.
 
 ## Offline reproduction and remaining limits
 

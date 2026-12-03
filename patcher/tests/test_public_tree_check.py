@@ -39,6 +39,52 @@ class PublicTreeCheckTest(unittest.TestCase):
     def test_clean_tree_passes(self):
         self.assertEqual(self.findings(), [])
 
+    def test_private_metadata_paths_are_refused(self):
+        paths = {
+            "apps/bridge/protocols/774.json",
+            "apps/bridge/protocols/776.json",
+            "apps/bridge/protocols/777.json",
+            "patcher/asset-selection.json",
+            "patcher/recipes/legacy-js-263/edits/patch-manifest.js.gpatch",
+            "port/native/kernel-mirror.toml",
+            "port/native/reviews/mesh-vertex-stride.json",
+            "port/native/reviews/ore-lock-entries.json",
+            "port/scripts/link-gap/known-26.3.json",
+            "port/tools/patchkit/acknowledgements.json",
+            "port/tools/patchkit/classification.tsv",
+            "port/tools/target-skips/js.txt",
+            "port/tools/target-skips/wasmgc.txt",
+        }
+        paths.update(
+            f"port/mc/profiles/{profile}/{name}"
+            for profile in ("1.21.11", "26.2", "26.3")
+            for name in ("kernel-mirror.lock", "patch-manifest.js.json", "patch-manifest.wasmgc.json",
+                         "spi.fingerprint", "usage.lock")
+        )
+        for rel in paths:
+            path = self.root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        self.assertEqual(self.findings(), [f"{rel}: private derived game metadata" for rel in sorted(paths)])
+
+    def test_private_metadata_is_refused_even_with_a_matching_exception(self):
+        rel = "port/native/kernel-mirror.toml"
+        path = self.root / rel
+        path.parent.mkdir(parents=True)
+        data = b"x" * (public_tree_check.MAX_BYTES + 1)
+        path.write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+        (self.root / "patcher" / "binary-allowlist.txt").write_text(f"{rel} {digest}\n", encoding="utf-8")
+        self.assertEqual(self.findings(), [f"{rel}: private derived game metadata"])
+
+    def test_public_generator_and_policy_paths_pass(self):
+        for rel in ("patcher/tools/local-metadata.py", "patcher/local-metadata.lock",
+                    "port/tools/kernelmirror/policy.json", "fixtures/patcher/asset-selection.json"):
+            path = self.root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        self.assertEqual(self.findings(), [])
+
     def test_vanilla_package_is_refused_unless_allowlisted(self):
         path = self.root / "src" / "net" / "minecraft" / "Foo.java"
         path.parent.mkdir(parents=True)
@@ -83,26 +129,13 @@ class PublicTreeCheckTest(unittest.TestCase):
         self.assertTrue(self.findings(require_hash_scan=True))
 
     def test_blocked_words_are_found_from_digests(self):
-        stem = "forbid" + "word"
-        digests = self.root / "patcher" / "blocked-term-hashes.txt"
-        digests.write_text(
-            digests.read_text(encoding="utf-8") + f"{len(stem)} {hashlib.sha256(stem.encode()).hexdigest()}\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        (self.root / "doc.md").write_text("Our " + stem.title() + "s page.\n", encoding="utf-8", newline="\n")
+        # One of the stored words, assembled at run time so this file itself stays clean.
+        (self.root / "doc.md").write_text("Our " + "Bench" + "marks page.\n", encoding="utf-8", newline="\n")
         self.assertTrue(any("blocked word" in f for f in self.findings()))
 
     def test_term_exception_allows_one_word_in_one_file(self):
-        stem = "forbid" + "word"
-        word = stem.title() + "s"
-        digest = hashlib.sha256(stem.encode()).hexdigest()
-        digests = self.root / "patcher" / "blocked-term-hashes.txt"
-        digests.write_text(
-            digests.read_text(encoding="utf-8") + f"{len(stem)} {digest}\n",
-            encoding="utf-8",
-            newline="\n",
-        )
+        word = "Bench" + "marks"
+        digest = hashlib.sha256(("bench" + "mark").encode()).hexdigest()
         (self.root / "gpu.js").write_text("// %s the GPU\n" % word, encoding="utf-8", newline="\n")
         (self.root / "other.js").write_text("// %s the GPU\n" % word, encoding="utf-8", newline="\n")
         (self.root / "patcher" / "term-exceptions.txt").write_text("gpu.js %s\n" % digest, encoding="utf-8", newline="\n")

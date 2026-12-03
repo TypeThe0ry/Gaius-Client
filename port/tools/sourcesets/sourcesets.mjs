@@ -19,8 +19,8 @@
 //   client  port/overrides/client/src/main/java    (client overrides, compiled by build-overlays.sh)
 //
 // Resolution for a profile, kind and TeaVM target: the shared root; then each selected set in
-// manifest order, first dropping the relative paths of its <kind>/excludes.txt (each must name a
-// file resolved so far) and then adding its <kind>/java files (a file replaces the one with the same
+// manifest order, first dropping the relative paths of its <kind>/excludes.txt (ordinary entries
+// must name a file resolved so far) and then adding its <kind>/java files (a file replaces one with the same
 // relative path); then the target root (port/src/target-<t>/java,
 // port/overrides/client/src/target-<t>/java). Finally the relocations of every selected set are
 // applied to the code (never comments or string literals) of each file that set did not provide.
@@ -184,17 +184,19 @@ function listFiles(directory) {
     return out;
 }
 
-/** The entries of an excludes.txt: '#' starts a comment, blank lines are ignored. */
+/** Parse exclude paths. '? ' marks an entry that may already be absent. */
 export function readExcludes(path) {
     if (!existsSync(path)) return [];
     const entries = [];
     readFileSync(path, "utf8").split(/\r?\n/u).forEach((line, index) => {
-        const entry = line.replace(/#.*$/u, "").trim();
-        if (!entry) return;
-        if (entry.startsWith("/") || entry.split("/").includes("..")) {
+        const text = line.replace(/#.*$/u, "").trim();
+        if (!text) return;
+        const optional = /^\?(?:\s|$)/u.test(text);
+        const entry = optional ? text.slice(1).trim() : text;
+        if (!entry || entry.startsWith("/") || entry.split("/").includes("..")) {
             fail(`${path}:${index + 1}: ${entry} must be a relative path`);
         }
-        entries.push({entry, line: index + 1});
+        entries.push({entry, line: index + 1, optional});
     });
     return entries;
 }
@@ -239,12 +241,11 @@ export function resolveSources(profileRef, kind, target = "js", root = DEFAULT_R
     for (const [rel, path] of listFiles(join(root, spec.base))) files.set(rel, {path, origin: "shared"});
     for (const set of sets) {
         const setRoot = join(root, "port/mc/shared", set.name, kind);
-        for (const {entry, line} of readExcludes(join(setRoot, "excludes.txt"))) {
-            if (!files.has(entry)) {
+        for (const {entry, line, optional} of readExcludes(join(setRoot, "excludes.txt"))) {
+            if (!files.delete(entry) && !optional) {
                 fail(`port/mc/shared/${set.name}/${kind}/excludes.txt:${line}: stale entry ${entry} `
                     + `(no such file before set ${set.name} for profile ${profile.id})`);
             }
-            files.delete(entry);
         }
         for (const [rel, path] of listFiles(join(setRoot, "java"))) files.set(rel, {path, origin: set.name});
     }
@@ -559,6 +560,9 @@ function selfTest() {
         expect("clean check", check(root), []);
         write("port/mc/shared/lts/src/excludes.txt", "p/Missing.java\n");
         expect("stale exclude", check(root).some((p) => p.includes("stale entry p/Missing.java")), true);
+        write("port/mc/shared/lts/src/excludes.txt", "? p/Kernel.java\n? p/Missing.java\n");
+        expect("optional excludes drop present paths and accept absent paths", list("gamma"),
+            ["p/Gone.java:shared", "p/Shared.java:shared"]);
         write("port/mc/shared/lts/src/excludes.txt", "p/Kernel.java\n");
         write("port/mc/shared/gen-2/relocations.tsv", "a.old.Payload\ta.fresh.Payload\nb.Unused\tc.Unused\n");
         expect("stale relocation", check(root).some((p) => p.includes("stale relocation b.Unused")), true);

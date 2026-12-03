@@ -1,0 +1,142 @@
+gaius-source-patch 2
+base 19b71b4d9696162d92427d623baab2b23c08c61f5aaa85d1834f4ffa547987af
+result 70944ff487990555e5fa5d8455b523375cf7ad9470d5df6eea25cf3d036874ba
+@@ 14 0
+=2 1
++ *  Modified for Gaius: Adapted file writes to browser-backed persistence.
+@@ 18 0
++import dev.gaius.browser.BrowserFilePersistence;
+@@ 21 0
++import java.util.Arrays;
+@@ 28 0
++    private String path;
++    private boolean dirty;
++    private boolean materializedRetained;
+@@ 42 0
++        BrowserFilePersistence.mount();
++        String absolutePath = file.getAbsolutePath();
++        try {
++            BrowserFilePersistence.materializeForOpen(absolutePath);
++        } catch (IOException exception) {
++            FileNotFoundException failure = new FileNotFoundException(absolutePath);
++            failure.initCause(exception);
++            throw failure;
+=44 1
+@@ 62 0
++        if (!append) {
+=47 1
++                truncateIfRequested(accessor, true);
++            } catch (IOException exception) {
+~47 16
+~87 20
++                } catch (IOException ignored) {
++                    // Preserve the truncation failure as the useful cause.
+~51 16
+~89 16
++                FileNotFoundException failure =
++                        new FileNotFoundException("Could not truncate file");
++                failure.initCause(exception);
++                throw failure;
+=51 2
++        initialize(absolutePath, accessor, !append);
+=62 2
++    public static void truncateIfRequested(VirtualFileAccessor accessor, boolean truncate) throws IOException {
++        if (truncate) {
++            accessor.resize(0);
++            accessor.seek(0);
+=44 1
+@@ 68 0
++    public TFileOutputStream(String path, VirtualFileAccessor accessor) {
++        initialize(path, accessor, false);
+=66 2
++    public TFileOutputStream(String path, VirtualFileAccessor accessor, boolean truncated)
++            throws IOException {
+~47 8
++            truncateIfRequested(accessor, truncated);
++        } catch (IOException failure) {
+=47 1
+~87 16
++            } catch (IOException closeFailure) {
++                failure.addSuppressed(closeFailure);
+=51 1
++            throw failure;
+=44 1
++        initialize(path, accessor, truncated);
+=66 2
++    private void initialize(String path, VirtualFileAccessor opened, boolean dirty) {
++        this.accessor = opened;
++        this.path = path;
++        this.dirty = dirty;
+~47 8
++            materializedRetained = BrowserFilePersistence.retainMaterializedChunkFile(path);
++        } catch (RuntimeException | Error failure) {
+~89 12
+=47 1
++                opened.close();
++            } catch (IOException closeFailure) {
++                failure.addSuppressed(closeFailure);
+=51 1
++            throw failure;
+=44 1
+=66 2
+@@ 76 0
++        dirty = true;
+@@ 82 0
++        persistIfDirty();
+@@ 86 4
++        VirtualFileAccessor opened = accessor;
++        if (opened == null) {
++            return;
+=44 1
++        IOException failure = null;
+~47 8
++            opened.flush();
++            persistIfDirty();
++        } catch (IOException exception) {
++            failure = exception;
+=44 1
+~47 8
++            opened.close();
++        } catch (IOException exception) {
++            if (failure == null) {
++                failure = exception;
++            } else {
++                failure.addSuppressed(exception);
+=51 1
++        } finally {
+~89 12
++            if (materializedRetained) {
++                materializedRetained = false;
++                BrowserFilePersistence.releaseMaterializedChunkFile(
++                        path, failure == null && !dirty);
+=51 2
++        if (failure != null) {
++            throw failure;
+=44 1
+@@ 98 0
++        dirty = true;
+=98 2
++    private void persistIfDirty() throws IOException {
++        if (!dirty || path == null) {
++            return;
+=44 1
++        int oldPosition = accessor.tell();
++        int size = accessor.size();
++        byte[] bytes = new byte[size];
++        accessor.seek(0);
++        int offset = 0;
++        while (offset < size) {
++            int read = accessor.read(bytes, offset, size - offset);
++            if (read <= 0) {
++                break;
+=51 1
++            offset += read;
+=44 1
++        accessor.seek(oldPosition);
++        if (offset < size) {
++            bytes = Arrays.copyOf(bytes, offset);
+=44 1
++        if (!BrowserFilePersistence.persist(path, bytes)) {
++            throw new IOException("Could not persist browser file " + path);
+=44 1
++        dirty = false;

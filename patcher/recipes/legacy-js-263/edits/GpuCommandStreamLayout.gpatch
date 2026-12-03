@@ -1,0 +1,33 @@
+gaius-source-patch 2
+base e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+result 33de97d9622151d4e8e780365e666e8f341114b4477f8491f86ba6682a31ae03
+@@ 0 0
++// GENERATED FILE. Run node port/tools/profilegen/gpu-command-stream-layout.mjs --write.
++package dev.gaius.gpu.webgpu;
++public final class GpuCommandStreamLayout {
++  private GpuCommandStreamLayout() {}
++  public static final int REGION_START = 65536;
++  public static final int REGION_CAPACITY_BYTES = 65536;
++  public static final int ALIGNMENT_BYTES = 8;
++  public static final int SLOT_COUNT = 1;
++  public static final int CAPACITY_WORDS = REGION_CAPACITY_BYTES / 4;
++  public static final int PASS_BEGIN = 1;
++  public static final int PASS_END = 2;
++  public static final int PIPELINE = 3;
++  public static final int BIND_GROUP = 4;
++  public static final int VERTEX = 5;
++  public static final int INDEX = 6;
++  public static final int SCISSOR = 7;
++  public static final int DRAW = 8;
++  public static final int DRAW_INDEXED = 9;
++  public static final int DRAW_INDIRECT = 10;
++  public static final int WRITE_BUFFER = 11;
++  public static final int FENCE = 12;
++  public static final int VIEWPORT = 13;
++  public static final int DRAW_WITH_OFFSETS = 14;
++  public static final int DRAW_INDEXED_WITH_OFFSETS = 15;
++  public static final int DRAW_INDEXED_INDIRECT_WITH_OFFSETS = 16;
++  public static final int SUBMIT = 17;
++  public static final int PASS_SUSPEND = 18;
++  public static final int PASS_RESUME = 19;
++}

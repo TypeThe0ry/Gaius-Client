@@ -53,9 +53,15 @@ docs/webgl2-emulation-ab.md
 !docs/resource-packs/**
 !docs/images/**
 
-# Withhold the emitters with upstream-derived or unresolved implementations.
-!port/tools/src/main/java/dev/gaius/tools/bridges/GaiusLightColumnAccessAsm.java
+# Keep any new Unihex emitters private until their implementations are reviewed.
 !port/tools/src/main/java/dev/gaius/tools/bridges/BrowserUnihexLoader*Asm.java
+port/tools/src/main/java/dev/gaius/tools/bridges/BrowserUnihexLoaderAsm.java
+port/tools/src/main/java/dev/gaius/tools/bridges/BrowserUnihexLoaderNested1Asm.java
+port/tools/src/main/java/dev/gaius/tools/bridges/BrowserUnihexLoaderNested2Asm.java
+port/tools/src/main/java/dev/gaius/tools/bridges/BrowserUnihexLoaderNestedBrowserGlyphAsm.java
+port/tools/src/main/java/dev/gaius/tools/bridges/BrowserUnihexLoaderNestedByteLinesAsm.java
+port/tools/src/main/java/dev/gaius/tools/bridges/BrowserUnihexLoaderNestedIntLinesAsm.java
+port/tools/src/main/java/dev/gaius/tools/bridges/BrowserUnihexLoaderNestedShortLinesAsm.java
 port/tools/src/main/java/dev/gaius/tools/bridges/BrowserUnihexLoaderNestedTableGlyphAsm.java
 # These diagnostics depend on the excluded bridge or an internal golden tree.
 !port/scripts/unihex-table-jvm-gate.mjs
@@ -92,7 +98,7 @@ port/tools/src/main/java/dev/gaius/tools/bridges/BrowserUnihexLoaderNestedTableG
 !patcher/docs/SHADER-PACKAGE.md
 !patcher/NOTES.md
 !port/wasm/shader-toolchain/README.md
-# The archive locks the exact bytes of this checkout loader.
+# The locked loader is distributed in the shader archive.
 !port/wasm/shader-toolchain/loader/gaius-shader-toolchain.js
 
 # CI-only download or legacy acceptance scripts.
@@ -137,8 +143,6 @@ port/tools/src/main/java/dev/gaius/tools/bridges/BrowserUnihexLoaderNestedTableG
 !port/scripts/performance-fixture-test.mjs
 !port/scripts/performance-metrics.mjs
 !port/scripts/quality-auto-tier-smoke.mjs
-!port/scripts/rd32-trace-chrome-smoke.mjs
-!port/scripts/relay-boot-cdp-compare.mjs
 !port/scripts/release-performance-matrix.mjs
 !port/scripts/service-worker-headers-smoke.mjs
 !port/scripts/worldgen-scheduler-smoke.mjs
@@ -160,7 +164,6 @@ port/tools/src/main/java/dev/gaius/tools/bridges/BrowserUnihexLoaderNestedTableG
 !tools/acceptance-harness.md
 !tools/build-and-publish-prerelease.ps1
 !tools/perf-train.sh
-!tools/release/race10/**
 !tools/verify-github-pages-cdp.mjs
 
 # Private hosted deployment configs and tests.
@@ -168,7 +171,6 @@ port/tools/src/main/java/dev/gaius/tools/bridges/BrowserUnihexLoaderNestedTableG
 !apps/bridge/deploy/**
 !apps/bridge/relay-deploy-smoke*.mjs
 !port/scripts/browser-relay-external-multiplayer-smoke.mjs
-!port/scripts/relay-boot-launcher.test.mjs
 !port/scripts/test-stage-train.py
 !tools/browser-multiplayer-terrain-cdp.mjs
 
@@ -180,7 +182,6 @@ port/tools/src/main/java/dev/gaius/tools/bridges/BrowserUnihexLoaderNestedTableG
 !port/scripts/section-task-queue-smoke.mjs
 !port/scripts/game-rules-handoff-jvm-smoke.mjs
 !port/scripts/server-movement-tracking-jvm-test.mjs
-!port/tools/src/test/java/dev/gaius/tools/RelayLifecycleRuntimeTest.java
 
 # Probes requiring private git history.
 !apps/bridge/relay-protocol-e2e.mjs
@@ -239,3 +240,46 @@ port/scripts/gson-type-token-smoke.mjs
 port/native/golden/shaders/shaderxlat-job.js
 port/scripts/fixtures/jsbody-minifier/generate.py
 port/scripts/fixtures/jsbody-minifier/pom.xml
+
+# Pubclean1 exclusions: non-build diagnostics, historical JS worker recipe,
+# internal release tooling, and build-time generated NOTICE / edition PNG.
+!patcher/recipes/NOTICE.distribution
+!patcher/recipes/legacy-worker-263/**
+!port/src/main/resources/assets/gaius/textures/gui/title/edition.png
+!port/tests/*-loopback/**
+!port/scripts/*-headed-loopback.mjs
+!port/scripts/browser-raw-ws-transport.test.mjs
+!port/scripts/fixtures/RealSectionPackedDiff.java
+!port/scripts/mesh-snapshot-b*.mjs
+!port/scripts/features-handoff/**
+!port/scripts/features-headed-gate.*
+!port/scripts/features-kernel/**
+!port/scripts/quickcheck/**
+!port/scripts/relay-boot-launcher.test.mjs
+!port/tools/src/test/java/dev/gaius/tools/*HandshakeCodecTest.java
+!port/tools/src/test/java/dev/gaius/tools/*RecordReplayTest.java
+!port/tools/src/test/java/dev/gaius/tools/RelayLifecycleRuntimeTest.java
+!tools/release/race10/**
+
+# Private derived metadata. Keep these rules after the broad includes.
+# The broad includes cover patcher/tools/local-metadata.py, patcher/local-metadata.lock,
+# and authored policy under port/tools/kernelmirror/.
+!apps/bridge/protocols/774.json
+!apps/bridge/protocols/776.json
+!apps/bridge/protocols/777.json
+!patcher/asset-selection.json
+!patcher/recipes/legacy-js-263/edits/patch-manifest.js.gpatch
+!patcher/recipes/legacy-js-263/patch-manifest.local.json
+!port/mc/profiles/*/kernel-mirror.lock
+!port/mc/profiles/*/patch-manifest*.json
+!port/mc/profiles/*/spi.fingerprint
+!port/mc/profiles/*/usage.lock
+!port/native/kernel-classes/features.txt
+!port/native/kernel-mirror.toml
+!port/native/reviews/features-lock-entry.json
+!port/native/reviews/mesh-vertex-stride.json
+!port/native/reviews/ore-lock-entries.json
+!port/scripts/link-gap/known-*.json
+!port/tools/patchkit/acknowledgements.json
+!port/tools/patchkit/classification.tsv
+!port/tools/target-skips/*.txt

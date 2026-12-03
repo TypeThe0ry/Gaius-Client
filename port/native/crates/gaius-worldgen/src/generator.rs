@@ -976,7 +976,10 @@ struct Noises32<'a> {
 
 impl Noises32<'_> {
     fn value(&mut self, s: Option<Sid>, x: i32, y: i32, z: i32) -> f32 {
-        self.program.sample_value(self.ctx, s.expect("aquifer root"), x, y, z)
+        match s {
+            Some(root) => self.program.sample_value(self.ctx, root, x, y, z),
+            None => 0.0,
+        }
     }
 
     /// `NoiseBasedAquifer.maxSurfaceLevel`.
@@ -984,7 +987,9 @@ impl Noises32<'_> {
         let (qx0, qx1, qz0, qz1) = (min_x >> 2, max_x >> 2, min_z >> 2, max_z >> 2);
         let v = Volume::new([qx1 - qx0 + 1, 1, qz1 - qz0 + 1], [qx0 << 2, 0, qz0 << 2], [4, 1, 4]);
         let mut b = self.ctx.arena.take(v.len());
-        let s = self.roots.surface_level.expect("aquifer surface level");
+        let Some(s) = self.roots.surface_level else {
+            return 0;
+        };
         self.program.sample_volume(self.ctx, s, &mut b[..v.len()], &v);
         let mut max = i32::MIN;
         for z in 0..v.size_z {
@@ -1211,7 +1216,9 @@ impl Biomes32<'_> {
                         .sample_volume(&mut self.ctx, self.roots.climate[k], &mut buf[..n], &v);
                     *b = buf;
                 }
-                let searcher = self.searcher.as_mut().expect("multi noise searcher");
+                let Some(searcher) = self.searcher.as_mut() else {
+                    return;
+                };
                 // Section by section, then x, y, z like LevelChunkSection.fillBiomesFromNoise.
                 for section_y in (0..size_y).step_by(4) {
                     for x in 0..nx {
@@ -1276,7 +1283,10 @@ impl Biomes64<'_> {
                 let target = core::array::from_fn(|k| {
                     quantize(self.program.compute(ctx, self.roots.climate[k], x, y, z, Kind::Direct) as f32)
                 });
-                self.searcher.as_mut().expect("multi noise searcher").find(target) as u16
+                match self.searcher.as_mut() {
+                    Some(searcher) => searcher.find(target) as u16,
+                    None => 0,
+                }
             }
         }
     }
@@ -1346,7 +1356,10 @@ impl SurfaceHost for Host32<'_, '_> {
                     self.program.sample_volume(self.ctx, s, &mut b, &v);
                     self.preliminary = Some(b);
                 }
-                self.preliminary.as_ref().expect("preliminary buffer")[i]
+                match self.preliminary.as_ref() {
+                    Some(buffer) => buffer[i],
+                    None => 0.0,
+                }
             }
             (None, Some(s)) => self.program.sample_value(self.ctx, s, x, 0, z),
         };

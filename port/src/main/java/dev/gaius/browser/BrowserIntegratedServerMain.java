@@ -345,6 +345,7 @@ public final class BrowserIntegratedServerMain {
 
     /** Patcher compatibility hook; vanilla tracking owns later distance changes. */
     public static void tickIntegratedServerDistances() {
+        BrowserGenOrder.tick(server);
         flushPendingPlayerChunkTracking();
         if (isWorkerRuntime() && configuredDistancesActive) {
             distanceAdvancePending = false;
@@ -1595,8 +1596,12 @@ public final class BrowserIntegratedServerMain {
     @JSBody(script = "return String(globalThis.__gaiusServerWorldId || '');")
     private static native String workerWorldId();
 
+    private static boolean isWorkerRuntime() {
+        return JsBatch.enabled() ? JsBatch.isWorkerRuntime() : isWorkerRuntimeJs();
+    }
+
     @JSBody(script = "return typeof WorkerGlobalScope !== 'undefined' && globalThis instanceof WorkerGlobalScope;")
-    private static native boolean isWorkerRuntime();
+    private static native boolean isWorkerRuntimeJs();
 
     @JSBody(script = "return String(globalThis.__gaiusServerSessionId || '');")
     private static native String workerSessionId();

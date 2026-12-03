@@ -78,16 +78,12 @@ Mods are not supported.
 
 ## Get started
 
-**This public tree cannot build the game on its own.** The overlay build also
-requires the omitted light and Unihex generator sources. See the
-[local overlay recipe](patcher/recipes/README.md#local-bridge-generation).
-
-Gaius provides no downloads, so you build your own copy with the patcher
-below once you have all the build inputs:
+The public tree supplies Gaius's build code, not the game or the local build
+inputs. Use the patcher below to build your own copy:
 
 1. Install and start each version you want once in the official Minecraft
    launcher.
-2. Run the Gaius Patcher on your computer (see the next section).
+2. [Prepare and verify local metadata](#prepare-the-local-metadata), then run the Patcher.
 3. Open the site folder or the single HTML file it writes in Chrome.
 
 ## Gaius Patcher
@@ -105,12 +101,61 @@ java patcher/GaiusPatcher.java prepare 26.3  # apply Gaius's source patches to y
 ```
 
 Before it reads any game file, the patcher asks you to accept its
-[terms of use](patcher/TERMS.md). Today it implements `doctor`, `fetch` and
-`prepare`; `build` is being wired up. Full instructions:
-[patcher/README.md](patcher/README.md).
+[terms of use](patcher/TERMS.md). For the full CLI and the locked self-build
+wrapper, see [patcher/README.md](patcher/README.md).
 
 **Do not share, upload or host your build.** If friends want to play, each of
 them runs the patcher with their own copy of the game.
+
+### Prepare the local metadata
+
+The public source export omits `port/native/kernel-mirror.toml` and other
+metadata. Set `GAIUS_LOCAL_METADATA_DIR` to an absolute directory outside
+both the source tree and the build output. If the mirror TOML is absent and
+this variable is unset, the Patcher stops before building.
+
+For the three WasmGC profiles, the 20 required SHA-256 pins in
+[`patcher/local-metadata.lock`](patcher/local-metadata.lock) cover:
+
+- `port/native/kernel-mirror.toml` and `patcher/asset-selection.json`;
+- under each `port/mc/profiles/{26.3,26.2,1.21.11}/`: `kernel-mirror.lock`,
+  `patch-manifest.js.json`, `patch-manifest.wasmgc.json`, `spi.fingerprint`, and
+  `usage.lock`;
+- `apps/bridge/protocols/{777,776,774}.json` respectively.
+
+Use the locked tools and legitimate local game inputs. Set `WORK` to the
+prepared input directory with one subdirectory per version (original client
+JAR and libraries, plus `client-mappings.txt` and the locally remapped
+`client-named.jar` for 1.21.11). See the fetch and remap instructions in the
+[Patcher guide](patcher/README.md#usage). Set `ASSET_INDEX_ROOT` to your local
+official launcher asset-index directory (`assets/indexes`), and `SERVER_ROOT`
+to the directory with the corresponding local `<version>/server.jar` inputs.
+From the source root, generate and verify all three profiles:
+
+```sh
+export GAIUS_LOCAL_METADATA_DIR="$HOME/gaius-local-metadata"
+metadata=patcher/tools/local-metadata.py
+python3 -I "$metadata" assets    --out "$GAIUS_LOCAL_METADATA_DIR" --asset-index-root "$ASSET_INDEX_ROOT"
+python3 -I "$metadata" profiles  --out "$GAIUS_LOCAL_METADATA_DIR" --work "$WORK"
+python3 -I "$metadata" kernel    --out "$GAIUS_LOCAL_METADATA_DIR" --work "$WORK"
+python3 -I "$metadata" patchkit  --out "$GAIUS_LOCAL_METADATA_DIR" --work "$WORK"
+python3 -I "$metadata" protocols --out "$GAIUS_LOCAL_METADATA_DIR" --server-root "$SERVER_ROOT"
+python3 -I "$metadata" verify    --out "$GAIUS_LOCAL_METADATA_DIR"
+```
+
+Keep the variable set when running `bash patcher/selfbuild.sh` or the Patcher
+`build` command. The generator refuses a pin mismatch; do not edit the lock to
+accept different bytes. The legacy JS-only recipe has a separate pin and is
+not part of this WasmGC procedure.
+
+The [local bridge recipe](patcher/recipes/README.md#local-bridge-generation)
+is a separate build step, not a source of metadata pins. `BrowserBridges`
+generates the light bridge and related overlay classes from your prepared
+client; the build checks all eight class hashes before staging them.
+`UnihexTableBuilder` generates the glyph table at WasmGC packaging time when
+enabled, using the prepared client and verified local font ZIPs. Both
+Gaius generators are in the source tree. The original game files, mappings,
+assets and generated outputs are not supplied by this export; keep them local.
 
 ## FAQ
 

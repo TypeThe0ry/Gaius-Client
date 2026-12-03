@@ -2,6 +2,45 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
+browser_sound_metadata_assets=(
+  "minecraft/sounds.json"
+  "pack.mcmeta"
+)
+browser_font_assets=(
+  "minecraft/font/include/unifont.json"
+  "minecraft/font/include/unifont_pua.json"
+  "minecraft/font/unifont.zip"
+  "minecraft/font/unifont_jp.zip"
+  "minecraft/font/unifont_pua.zip"
+)
+# Browser-language auto-selection order, shared with the offline policy planner.
+browser_locales=(zh_cn es_es zh_tw zh_hk es_mx ja_jp ko_kr fr_fr de_de ru_ru pt_br)
+browser_language_assets=()
+for locale in "${browser_locales[@]}"; do
+  browser_language_assets+=("minecraft/lang/$locale.json")
+done
+browser_title_prefix="minecraft/textures/gui/title/background/"
+
+# Read-only entry point for the Java patcher's asset selection generator.
+if [[ "${1:-}" == "--asset-selection-plan" ]]; then
+  [[ "$#" == 2 ]] || { echo "Usage: $0 --asset-selection-plan INDEX" >&2; exit 2; }
+  browser_exact_assets="$(printf '%s\n' "${browser_sound_metadata_assets[@]}" \
+    "${browser_language_assets[@]}" "${browser_font_assets[@]}" | jq -R . | jq -s .)"
+  exec jq -e -L "$root/port/scripts" --argjson exact "$browser_exact_assets" \
+    --arg title "$browser_title_prefix" '
+    include "browser-sound-path";
+    .objects as $objects
+    | [$objects | keys[] | select(browser_sound_path)] as $sounds
+    | browser_sound_groups as $groups
+    | if any($sounds[]; browser_sound_group as $group | $groups | index($group) == null)
+      then error("playable sound category has no ordered browser asset rule") else . end
+    | {
+      exact: ($exact + ([$sounds[] | select(browser_required_ui_sound)] | sort_by(browser_ui_sound_order))),
+      prefixes: ([{prefix: $title}] + [$groups[] | {prefix: (browser_sound_root + . + "/"), suffix: ".ogg"}])
+    }
+  ' "$2"
+fi
+
 source "$root/port/scripts/version-profile.sh"
 gaius_load_version_profile "$root"
 version="$GAIUS_MINECRAFT_VERSION"
@@ -106,26 +145,10 @@ echo "Fetching browser sound asset index $asset_index_id"
 download_verified "$asset_index_url" "$asset_index_sha1" "$asset_index"
 
 echo "Fetching browser gameplay sound assets"
-browser_sound_metadata_assets=(
-  "minecraft/sounds.json"
-)
-browser_font_assets=(
-  "minecraft/font/include/unifont.json"
-  "minecraft/font/include/unifont_pua.json"
-  "minecraft/font/unifont.zip"
-  "minecraft/font/unifont_jp.zip"
-  "minecraft/font/unifont_pua.zip"
-)
-# Vanilla language files for the browser-language auto-selection. Cached here once
-# (SHA-1 verified like every other object) so build-teavm.sh only reads the cache and
-# works offline afterwards; keep this list in sync with gaius_extra_locales there.
-for locale in zh_cn es_es zh_tw zh_hk es_mx ja_jp ko_kr fr_fr de_de ru_ru pt_br; do
-  browser_font_assets+=("minecraft/lang/$locale.json")
-done
 browser_background_assets=()
 while IFS= read -r logical_path; do
   browser_background_assets+=("$logical_path")
-done < <(jq -r '.objects | keys[] | select(startswith("minecraft/textures/gui/title/background/"))' "$asset_index" | tr -d '\r')
+done < <(jq -r --arg title "$browser_title_prefix" '.objects | keys[] | select(startswith($title))' "$asset_index" | tr -d '\r')
 browser_sound_assets=()
 while IFS= read -r logical_path; do
   browser_sound_assets+=("$logical_path")
@@ -153,7 +176,7 @@ export -f gaius_mojang_curl curl_with_retries download_verified download_browser
 if [[ "${GAIUS_FETCH_BROWSER_ASSETS:-1}" == "0" ]]; then
   echo "Skipping browser asset objects (GAIUS_FETCH_BROWSER_ASSETS=0)"
 else
-  printf '%s\n' "${browser_sound_metadata_assets[@]}" "${browser_sound_assets[@]}" "${browser_font_assets[@]}" "${browser_background_assets[@]}" |
+  printf '%s\n' "${browser_sound_metadata_assets[@]}" "${browser_sound_assets[@]}" "${browser_font_assets[@]}" "${browser_language_assets[@]}" "${browser_background_assets[@]}" |
     xargs -n 1 -P "${GAIUS_FETCH_PARALLEL:-16}" bash -c 'download_browser_asset "$0"'
 fi
 
@@ -166,7 +189,7 @@ else
 fi
 echo "  libraries: $(find "$libraries" -type f -name '*.jar' | wc -l | tr -d ' ')"
 echo "  browser sound assets: ${#browser_sound_assets[@]} playable, ${#browser_sound_metadata_assets[@]} metadata"
-echo "  browser Unicode font assets: ${#browser_font_assets[@]}"
+echo "  browser Unicode font assets: $((${#browser_font_assets[@]} + ${#browser_language_assets[@]}))"
 jq '{id, protocol_version, world_version, java_version, pack_version}' \
   "$work/client-version.json"
 node "$root/port/scripts/check-version-profile.mjs" \

@@ -1,10 +1,11 @@
 gaius-source-patch 2
 base 8b90ef6304cd0ac470189ad527bfa8b49369fbd482b9633999f96b591beca4a7
-result 742bcc6bd4f78d1a93c6074af7809964d30999f5982851a6ef33db91b44c45cf
-@@ 2 1
+result cb4ec59d179914320c5b8b70b2c7e1cd01a893696896c173b40756c1670a4d91
+@@ 2 0
 +import dev.gaius.browser.ArchivedStreams;
 +import dev.gaius.browser.AssetArchive;
 +import dev.gaius.browser.BrowserResourceList;
+@@ 3 0
 +import java.io.ByteArrayInputStream;
 +import java.io.IOException;
 @@ 4 1
@@ -14,7 +15,7 @@ result 742bcc6bd4f78d1a93c6074af7809964d30999f5982851a6ef33db91b44c45cf
 @@ 15 1
 @@ 17 1
 @@ 19 1
-@@ 23 4
+@@ 23 3
 @@ 28 0
 +/**
 + * Serves the official 26.3 vanilla pack from Gaius' validated browser asset archive.
@@ -38,12 +39,12 @@ result 742bcc6bd4f78d1a93c6074af7809964d30999f5982851a6ef33db91b44c45cf
 + * {@code VanillaPackResourcesBuilder.build} use the full resources as the only layer, so the
 + * archive is exposed once per vanilla pack, as on 26.2.
 + */
-@@ 29 1
+@@ 30 0
 +    private static final String RESOURCE_LIST = "dev/gaius/browser/minecraft-resources.txt";
 +    private static final String FALLBACK_PACK_ICON = "assets/minecraft/textures/misc/unknown_pack.png";
 =1 1
-@@ 31 2
-+    private final ResourceMetadata metadata;
+@@ 32 1
++    private ResourceMetadata resourceMetadata;
 @@ 34 2
 +    private final String[] resources;
 +    private final Set<String> resourceSet;
@@ -57,8 +58,7 @@ result 742bcc6bd4f78d1a93c6074af7809964d30999f5982851a6ef33db91b44c45cf
 +            Set<String> namespaces,
 +            List<Path> rootPaths,
 +            Map<PackType, List<Path>> pathsForType) {
-@@ 45 4
-~180 8
+@@ 46 3
 +        Set<String> browserNamespaces = new HashSet<>(namespaces);
 +        browserNamespaces.add("gaius");
 +        this.namespaces = Set.copyOf(browserNamespaces);
@@ -132,7 +132,22 @@ result 742bcc6bd4f78d1a93c6074af7809964d30999f5982851a6ef33db91b44c45cf
 @@ 127 5
 +    @Override
 +    public <T> T getMetadataSection(MetadataSectionType<T> type) {
-+        return this.metadata.getSection(type).orElse(null);
++        // Vanilla reads pack.mcmeta through the pack root and falls back to the
++        // built-in pack-format metadata. The browser archive must provide the
++        // root file (the language list lives there); without this fallback the
++        // language manager only sees en_us and ignores options.txt lang.
++        ResourceMetadata metadata = this.resourceMetadata;
++        if (metadata == null) {
+~128 12
++                metadata = AbstractPackMetadataResources.loadMetadata(this);
++            } catch (Exception exception) {
++                LOGGER.warn("Failed to parse vanilla pack metadata", exception);
++                metadata = ResourceMetadata.EMPTY;
+=59 1
++            this.resourceMetadata = metadata;
+=60 1
++        T section = metadata.getSection(type).orElse(null);
++        return section != null ? section : this.builtInMetadata.getSection(type).orElse(null);
 =49 1
 @@ 133 11
 +    @Override

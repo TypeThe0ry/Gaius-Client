@@ -2,8 +2,6 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-source "$root/patcher/recipes/local-bridge-sources.sh"
-gaius_local_bridge_sources "$root/port/tools/src/main/java/dev/gaius/tools/bridges"
 source "$root/port/scripts/teavm-publication-gate.sh"
 source "$root/port/scripts/overlay-lock.sh"
 # The writer lock of the overlay directory (overlay-lock.sh), taken once the profile names
@@ -58,6 +56,16 @@ case "$teavm_target" in
     ;;
 esac
 export GAIUS_TEAVM_TARGET="$teavm_target"
+
+features_kernel="${GAIUS_FEATURES_KERNEL:-0}"
+case "$features_kernel" in
+  0|1) ;;
+  *) echo "Unknown GAIUS_FEATURES_KERNEL '$features_kernel' (expected 0 or 1)" >&2; exit 1 ;;
+esac
+if [[ "$features_kernel" == 1 ]] && ! jq -e '.featuresKernelSupported == true' "$GAIUS_VERSION_PROFILE" >/dev/null; then
+  echo "GAIUS_FEATURES_KERNEL=1 is not supported by profile $version" >&2
+  exit 1
+fi
 
 # target_source_root MAIN_ROOT: prints the target-specific sibling of a
 # .../src/main/java source root.
@@ -362,11 +370,37 @@ if [[ ! -f "$source_root/$byte_order" || ! -f "$source_root/$inflater_stream" ]]
   fi
   classlib_recipe_sources="$overlay_work/classlib-recipe-sources"
   vineflower_jar="${GAIUS_VINEFLOWER_JAR:-$root/port/work/tools/$(jq -er '.vineflower.file' "$root/patcher/toolchain.lock")}"
-  python3 -B "$root/patcher/recipes/apply-teavm-classlib.py" --version "$teavm_version" \
-    --maven-repository "$maven_repository" --vineflower "$vineflower_jar" --out "$classlib_recipe_sources"
-  sources=("$classlib_recipe_sources/$byte_order" "$classlib_recipe_sources/$inflater_stream")
+  stream_args=(--file-streams)
+  if [[ "$teavm_target" == wasmgc ]]; then
+    stream_args+=(--hash-set --wasmgc-263)
+  fi
+  classlib_source_list="$overlay_work/classlib-recipe-sources.txt"
+  python3 -B "$root/patcher/recipes/apply-teavm-classlib.py" --version "$teavm_version" "${stream_args[@]}" \
+    --maven-repository "$maven_repository" --vineflower "$vineflower_jar" --out "$classlib_recipe_sources" \
+    --source-list "$classlib_source_list"
+  while IFS= read -r relative_source; do
+    if [[ ! -f "$source_root/$relative_source" && ! -f "$(target_source_root "$source_root")/$relative_source" ]]; then
+      sources+=("$classlib_recipe_sources/$relative_source")
+    fi
+  done < "$classlib_source_list"
 fi
 classlib_target_root="$(target_source_root "$source_root")"
+jspi_lock=org/teavm/classlib/java/util/concurrent/locks/TLockSupport.java
+generated_jspi=false
+if [[ "$teavm_target" == wasmgc ]]; then
+  jspi_thread=org/teavm/classlib/java/lang/TJspiThreadSupport.java
+  if [[ ! -f "$classlib_target_root/$jspi_thread" || ! -f "$classlib_target_root/$jspi_lock" ]]; then
+    if [[ -e "$classlib_target_root/$jspi_thread" || -e "$classlib_target_root/$jspi_lock" ]]; then
+      echo 'Expected both WasmGC thread overrides or neither' >&2
+      exit 1
+    fi
+    jspi_sources="$overlay_work/classlib-jspi-sources"
+    python3 -B "$root/patcher/recipes/apply-teavm-classlib.py" jspi \
+      --cache "${GAIUS_JSPI_SOURCE_CACHE:-$root/port/work/tools/jspi-sources}" --out "$jspi_sources"
+    sources+=("$jspi_sources/$jspi_thread" "$jspi_sources/$jspi_lock")
+    generated_jspi=true
+  fi
+fi
 while IFS= read -r source; do
   if [[ -f "$classlib_target_root/${source#"$source_root/"}" ]]; then
     continue
@@ -396,6 +430,9 @@ for source in \
   "$root/port/src/main/java/org/teavm/classlib/java/nio/channels/TFileLock.java" \
   "$root/port/src/main/java/org/teavm/classlib/java/util/concurrent/locks/TLockSupport.java"; do
   # A target-specific classlib root may replace one of these (wasmgc: TLockSupport).
+  if [[ "$generated_jspi" == true && "$source" == "$root/port/src/main/java/$jspi_lock" ]]; then
+    continue
+  fi
   if [[ -f "$classlib_target_root/${source#"$root/port/src/main/java/"}" ]]; then
     continue
   fi
@@ -419,6 +456,14 @@ while IFS= read -r jdk_release; do
   done
 done < <(find "$root/port/overrides/jdk" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' \
   -exec basename {} \; 2>/dev/null | sort -n)
+collections_pkg=org/teavm/classlib/java/util
+if [[ ! -v "jdk_sources[$collections_pkg/TCollectionsModernSupport.java]" && ! -e "$source_root/$collections_pkg/THashMap.java" ]]; then
+  collections_sources="$overlay_work/generated-sources/collections"
+  python3 -I -B "$root/patcher/recipes/collections-modern-263.py" \
+    --cache "${GAIUS_COLLECTIONS_263_CACHE:-$root/port/work/tools/collections-sources}" --out "$collections_sources"
+  jdk_sources["$collections_pkg/TCollectionsModernSupport.java"]="$collections_sources/$collections_pkg/TCollectionsModernSupport.java"
+  sources+=("$collections_sources/$collections_pkg/THashMap.java")
+fi
 while IFS= read -r jdk_relative; do
   [[ -n "$jdk_relative" ]] || continue
   if [[ -f "$source_root/$jdk_relative" || -f "$classlib_target_root/$jdk_relative" ]]; then
@@ -641,6 +686,52 @@ build_library_overlay() {
     compile_classpath="$compile_classpath${java_classpath_separator}${java_maven_repository}/org/teavm/teavm-core/$teavm_version/teavm-core-$teavm_version.jar"
   fi
   local library_sources=()
+  local generated_backend=""
+  if [[ "$name" == lwjgl && "$version" == 26.3 ]]; then
+    generated_backend=org/lwjgl/system/BrowserMemoryBackend.java
+    local generated_source="$overlay_work/generated-sources/lwjgl/$generated_backend"
+    python3 "$root/patcher/recipes/lwjgl-memory-263.py" "$source_jar" "$generated_source" || return 1
+    library_sources+=("$generated_source")
+  fi
+  if [[ "$name" == jopt-simple && ! -f "$source_dir/joptsimple/internal/Columns.java" ]]; then
+    local columns="$overlay_work/generated-sources/jopt-simple/joptsimple/internal/Columns.java"
+    python3 -I -B "$root/patcher/recipes/jopt-simple-263.py" --jar "$source_jar" \
+      --vineflower "${GAIUS_VINEFLOWER_JAR:-$root/port/work/tools/$(jq -er '.vineflower.file' "$root/patcher/toolchain.lock")}" \
+      --output "$columns" || return 1
+    library_sources+=("$columns")
+  fi
+  if [[ "$name" == lwjgl-openal || "$name" == slf4j ]]; then
+    local helper_package helper helper_path helper_source
+    local helpers=()
+    case "$name" in
+      lwjgl-openal) helper_package=org/lwjgl/openal; helpers=(AL ALC ALUtil) ;;
+      slf4j) helper_package=org/slf4j/helpers; helpers=(Util) ;;
+    esac
+    for helper in "${helpers[@]}"; do
+      helper_path="$helper_package/$helper.java"
+      if [[ ! -f "$source_dir/$helper_path" && ! -f "$version_source_dir/$helper_path" && ! -f "$target_source_dir/$helper_path" ]]; then
+        helper_source="$overlay_work/generated-sources/$name/$helper_path"
+        python3 -I -B "$root/patcher/recipes/browser-helpers-263.py" "$helper" "$source_jar" "$helper_source" || return 1
+        library_sources+=("$helper_source")
+      fi
+    done
+  fi
+  # Public exports generate these browser overrides from the local LWJGL ABI.
+  if [[ "$artifact_version" == 3.4.3 || "$artifact_version" == 3.4.1 || "$artifact_version" == 3.3.3 ]]; then
+    local graphics_classes=() graphics_class graphics_path
+    case "$name" in
+      lwjgl-opengl) graphics_classes=(GL GLCapabilities) ;;
+      lwjgl-stb) graphics_classes=(STBImage) ;;
+    esac
+    for graphics_class in "${graphics_classes[@]}"; do
+      graphics_path="org/lwjgl/${name#lwjgl-}/$graphics_class.java"
+      if [[ ! -f "$source_dir/$graphics_path" && ! -f "$version_source_dir/$graphics_path" && ! -f "$target_source_dir/$graphics_path" ]]; then
+        local graphics_source="$overlay_work/generated-sources/$name/$graphics_path"
+        python3 "$root/patcher/recipes/lwjgl-graphics-263.py" "$graphics_class" "$source_jar" "$graphics_source" || return 1
+        library_sources+=("$graphics_source")
+      fi
+    done
+  fi
   local relative_source
   local library_excludes
   library_excludes="$(gaius_version_excludes "$version_excludes" "$source_dir")"
@@ -662,7 +753,7 @@ build_library_overlay() {
   if [[ -d "$version_source_dir" ]]; then
     echo "Adding $name $artifact_version overrides from $version_source_dir"
     while IFS= read -r source; do
-      if [[ -f "$target_source_dir/${source#"$version_source_dir/"}" ]]; then
+      if [[ "${source#"$version_source_dir/"}" == "$generated_backend" || -f "$target_source_dir/${source#"$version_source_dir/"}" ]]; then
         continue
       fi
       library_sources+=("$source")
@@ -724,18 +815,32 @@ build_library_overlay \
   "$overlay_work/libraries/$slf4j_path"
 
 gson_path="$(gaius_library_path "com.google.code.gson:gson")"
+gson_sources="$root/port/overrides/libraries/gson/src/main/java"
+if [[ ! -f "$gson_sources/com/google/gson/internal/UnsafeAllocator.java" && ! -f "$gson_sources/com/google/gson/internal/sql/SqlTypesSupport.java" ]]; then
+  gson_sources="$overlay_work/generated-sources/gson/src/main/java"
+  python3 -I -B "$root/patcher/recipes/gson-263.py" --gson "$work/libraries/$gson_path" \
+    --vineflower "${GAIUS_VINEFLOWER_JAR:-$root/port/work/tools/$(jq -er '.vineflower.file' "$root/patcher/toolchain.lock")}" --out "$gson_sources"
+fi
 build_library_overlay \
   gson \
   "$work/libraries/$gson_path" \
-  "$root/port/overrides/libraries/gson/src/main/java" \
+  "$gson_sources" \
   "$overlay_work/libraries/$gson_path"
 
 mojang_logging_path="$(gaius_library_path "com.mojang:logging")"
-build_library_overlay \
-  mojang-logging \
-  "$work/libraries/$mojang_logging_path" \
-  "$root/port/overrides/libraries/mojang-logging/src/main/java" \
-  "$overlay_work/libraries/$mojang_logging_path"
+if [[ "$version" == 26.3 || ! -f "$root/port/overrides/libraries/mojang-logging/src/main/java/com/mojang/logging/LogUtils.java" ]]; then
+  # The recipe checks both official inputs; do not use the SLF4J overlay built above.
+  java "$(extrefs_native_path "$root/patcher/recipes/BrowserLogUtils263.java")" \
+    "$(extrefs_native_path "$work/libraries/$mojang_logging_path")" \
+    "$(extrefs_native_path "$work/libraries/$slf4j_path")" \
+    "$(extrefs_native_path "$overlay_work/libraries/$mojang_logging_path")"
+else
+  build_library_overlay \
+    mojang-logging \
+    "$work/libraries/$mojang_logging_path" \
+    "$root/port/overrides/libraries/mojang-logging/src/main/java" \
+    "$overlay_work/libraries/$mojang_logging_path"
+fi
 
 joml_path="$(gaius_library_path "org.joml:joml")"
 build_library_overlay \
@@ -772,8 +877,7 @@ javac --release 21 -proc:none \
   -classpath "$java_asm_jar${java_classpath_separator}$java_asm_tree_jar${java_classpath_separator}$java_maven_repository/org/teavm/teavm-core/$teavm_version/teavm-core-$teavm_version.jar" \
   -sourcepath "$root/port/tools/src/main/java" \
   -d "$tool_classes" \
-  "$root/port/tools/src/main/java/dev/gaius/tools/"*.java \
-  "${GAIUS_EXTRA_BRIDGE_SOURCES[@]}"
+  "$root/port/tools/src/main/java/dev/gaius/tools/"*.java
 
 # Client patchers record every patch through dev.gaius.tools.PatchRegistry.
 # They receive the profile id and the bring-up state both as system
@@ -1342,8 +1446,8 @@ echo "Compiling ${#client_override_sources[@]} Minecraft $version browser overri
 # their Java callers. Keep main-source bridges separate for Maven's output tree.
 main_bridge_classes="$overlay_work/main-bridge-classes"
 rm -rf "$main_bridge_classes"
-java -classpath "$tool_classes:$asm_jar" dev.gaius.tools.BrowserBridges \
-  "$patch_set" "$render_seam" src "$(extrefs_native_path "$main_bridge_classes")"
+java -classpath "$tool_classes:$asm_jar:$asm_tree_jar" dev.gaius.tools.BrowserBridges \
+  "$patch_set" "$render_seam" src "$(extrefs_native_path "$main_bridge_classes")" "$version" "$java_client_jar"
 java -classpath "$tool_classes:$asm_jar" dev.gaius.tools.BrowserBridges \
   "$patch_set" "$render_seam" client "$(extrefs_native_path "$client_override_classes")"
 client_override_classpath="$(extrefs_native_path "$client_override_classes")${java_classpath_separator}$java_client_jar${java_classpath_separator}$java_classlib_classes${java_classpath_separator}$java_work_classpath"
@@ -1357,6 +1461,11 @@ javac_with_source_argfile "$overlay_work/client-override-sources.argfile" \
   -- "${client_override_sources[@]}"
 rm -rf "$client_override_staging"
 jar --update --file "$client_output" -C "$client_override_classes" .
+# The frozen JS POM already puts this JAR on both roles' classpaths. WasmGC
+# consumes the same generated bytes separately as main-module resources.
+if [[ "$teavm_target" == js ]]; then
+  jar --update --file "$client_output" -C "$main_bridge_classes" .
+fi
 
 # One client patcher step: run dev.gaius.tools.<Class> with the PatchRegistry
 # properties, then fold everything written so far into the client jar.  Each
@@ -1492,6 +1601,16 @@ if [[ "$render_seam" == none ]]; then
   echo "Render seam: none for Minecraft $version (the WebGPU core stays out of the client overlay)"
 else
   jar --update --file "$client_output" -C "$gpu_core_classes" .
+  if [[ "$teavm_target" == wasmgc ]]; then
+    gpu_core_alias_classes="$overlay_work/gpu-core-alias-classes"
+    mkdir -p "$gpu_core_alias_classes"
+    find "$gpu_core_alias_classes" -type f -delete
+    java -classpath "$tool_classes:$asm_jar:$asm_tree_jar" \
+      dev.gaius.tools.WasmGcAliasPatcher \
+      "$client_output" \
+      "$gpu_core_alias_classes"
+    jar --update --file "$client_output" -C "$gpu_core_alias_classes" .
+  fi
   gpu_seam_sources=()
   while IFS= read -r source; do
     gpu_seam_sources+=("$source")

@@ -9,6 +9,9 @@
 #   bash port/tools/seamprobe/seamprobe.sh <profile> --check    compare with the committed fingerprint
 #   bash port/tools/seamprobe/seamprobe.sh <profile> --print    print the whole fingerprint
 #
+# --work-root DIR uses DIR/<profile> instead of port/work/<profile> for cached inputs.
+# GAIUS_LOCAL_METADATA_DIR redirects --write/--check to the same logical path in that root.
+#
 # --check exits 0 when unchanged, 1 when the signature changed (the adapter has to change), 2 when
 # only method bodies changed (review), 3 when seam.json is out of date or an input is missing.
 set -euo pipefail
@@ -17,12 +20,25 @@ root="$(cd "$(dirname "$0")/../../.." && pwd)"
 source "$root/port/tools/seamprobe/seam-env.sh"
 
 profile="${1:-}"
-mode="${2:-}"
 if [[ -z "$profile" ]]; then
-  echo "usage: seamprobe.sh <profile> [--write|--check|--print]" >&2
+  echo "usage: seamprobe.sh <profile> [--write|--check|--print] [--work-root DIR]" >&2
   exit 3
 fi
-seam_env_init "$root" "$profile" || exit 3
+shift
+mode=""
+work_root="$root/port/work"
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    --write|--check|--print)
+      [[ -z "$mode" ]] || { echo "Choose one seamprobe mode" >&2; exit 3; }
+      mode="$1"; shift ;;
+    --work-root)
+      [[ -n "${2:-}" && "$2" != --* ]] || { echo "--work-root requires DIR" >&2; exit 3; }
+      work_root="$2"; shift 2 ;;
+    *) echo "Unknown seamprobe option $1" >&2; exit 3 ;;
+  esac
+done
+seam_env_init "$root" "$profile" "$work_root" || exit 3
 if [[ "$SEAM_GENERATION" == "none" ]]; then
   echo "Minecraft $profile selects no render seam (renderSeam is none); nothing to fingerprint."
   exit 0
@@ -36,7 +52,7 @@ if [[ ! -f "$SEAM_JAR" ]]; then
   exit 3
 fi
 file_pattern="$(jq -r '.fingerprint.file' "$SEAM_DIR/seam.json" | tr -d '\r')"
-fingerprint="$root/${file_pattern//\{profile\}/$profile}"
+fingerprint="${GAIUS_LOCAL_METADATA_DIR:-$root}/${file_pattern//\{profile\}/$profile}"
 
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
@@ -49,6 +65,5 @@ case "$mode" in
   --check) arguments+=(--check "$(seam_path "$fingerprint")") ;;
   --print) arguments+=(--print) ;;
   "") ;;
-  *) echo "Unknown mode $mode" >&2; exit 3 ;;
 esac
 "$SEAM_JAVA" -classpath "$SEAM_ASM" "$(seam_path "$root/port/tools/seamprobe/SeamProbe.java")" "${arguments[@]}"

@@ -19,7 +19,7 @@ public final class GaiusServerProtocolUi {
             int y = screenHeight / 4 + 94;
             return CycleButton.<String>builder(
                     GaiusServerProtocolUi::protocolLabel, current)
-                    .withValues(List.of("relay", "plugin", "eagler"))
+                    .withValues(List.of("relay", "plugin", "websocket"))
                     .create(x, y, 200, 20, BrowserI18n.text("server.protocol"),
                             (button, value) -> data.gaiusProtocol = value);
         } catch (Throwable ignored) {
@@ -39,7 +39,7 @@ public final class GaiusServerProtocolUi {
         return switch (TransportKind.fromProtocol(protocol)) {
             case RELAY -> BrowserI18n.text("server.protocol.relay");
             case PLUGIN -> BrowserI18n.text("server.protocol.plugin");
-            case EAGLER -> BrowserI18n.text("server.protocol.eagler");
+            case WEBSOCKET -> BrowserI18n.text("server.protocol.websocket");
             case WSPROXY -> BrowserI18n.text("server.protocol.wsproxy");
         };
     }

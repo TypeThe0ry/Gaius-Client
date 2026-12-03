@@ -29,7 +29,8 @@ The spec is `<KIND> [js|wasmgc]... [<profiles>]...`:
 
 PatchRegistry treats a spec without targets as both, but `lint` requires every registration to
 name them (see "Domains"); a patch of one target is reported as `PATCH_TARGET_SKIPPED` by the
-other (`port/tools/target-skips/<target>.txt` lists those ids for the G4 gate). Profiles default
+other. G4 reads `port/tools/target-skips/<target>.txt` in a private checkout and
+`port/tools/target-skips/<target>.policy` in a public checkout. Profiles default
 to `*`; terms are a profile id, `>=<id>`, `<=<id>` or a comma-separated union, compared on the
 leading dotted numbers (`>=26.3` covers `26.4-snapshot-2`). A profile outside the spec reports
 `PATCH_NOT_APPLICABLE <id> profile=<p>` without running the body. The current specs declare the

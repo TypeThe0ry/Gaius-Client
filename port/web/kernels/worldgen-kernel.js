@@ -60,11 +60,17 @@
   const TERRAIN_RESULT_BYTES = 256 * 1024;
   const BIOMES_RESULT_BYTES = 8 * 1024;
   const FLAG_KEEP_NOISE = 1 << 8;
+  const FLAG_COMPACT_INDICES = 1 << 9;
   const FALLBACK_PREFIX = "worldgen-fallback:";
+  const FEATURES_DECLINED_PREFIX = "features-declined:";
   const KERNEL_FLAGS_MASK = 0xff;
   const DEFAULT_DEADLINE_MS = 60000;
   const WATCHDOG_INTERVAL_MS = 1000;
   const VIEWER_INTERVAL_MS = 250;
+  // A normal FEATURES frontier trails terrain. Allow the initial terrain halo and a grace
+  // period before diagnosing an opt-in verify run that has never dispatched FEATURES.
+  const FEATURES_VERIFY_TERRAIN_JOBS = 512;
+  const FEATURES_VERIFY_GRACE_MS = 10000;
   const MB = 1024 * 1024;
   const TRANSIENT_CODES = new Set([
     "backpressure", "stale", "cancelled", "superseded", "terminated", "runtime-disabled",
@@ -86,6 +92,7 @@
     reason: "",
     draining: false,
     generators: new Map(),  // key -> {handle, failed}
+    featureGenerators: new Map(),  // key -> {handle, failed, loaded}
     pending: new Map(),     // ticket -> job record (until it settles)
     drainWaiters: [],
     settlementQueue: [],
@@ -113,6 +120,10 @@
     ringJobs: 0,
     ringFallbacks: 0,
     kindStats: Object.create(null),
+    featuresVerifyTerrain: 0,
+    featuresVerifyDispatched: 0,
+    featuresVerifyTimer: null,
+    featuresVerifyError: "",
   };
 
   function config() {
@@ -120,14 +131,70 @@
     return c && typeof c === "object" ? c : null;
   }
 
+  let cachedSearch = null;
+  let cachedSearchParams = null;
+
   function urlParam(name) {
     try {
       const search = String(global.location && global.location.search || "");
       if (!search || typeof URLSearchParams !== "function") return null;
-      return new URLSearchParams(search).get(name);
+      if (search !== cachedSearch) {
+        cachedSearch = search;
+        cachedSearchParams = new URLSearchParams(search);
+      }
+      return cachedSearchParams.get(name);
     } catch (_) {
       return null;
     }
+  }
+
+  function featuresEnabled() {
+    const c = config();
+    if (global.__gaiusFeaturesKernelSupported !== true && !(c && c.featuresSupported === true)) return false;
+    const value = urlParam("gaiusFeaturesKernel");
+    if (value !== null) return /^(1|on|true|yes)$/i.test(value);
+    if (c && typeof c.featuresEnabled === "boolean") return c.featuresEnabled;
+    return global.__gaiusFeaturesKernelDefault === true;
+  }
+
+  function featuresVerifyEnabled() {
+    const c = config();
+    return featuresEnabled() && !!(c && c.featuresVerify === true);
+  }
+
+  function cancelFeaturesVerifyCheck() {
+    if (state.featuresVerifyTimer !== null && typeof global.clearTimeout === "function") {
+      global.clearTimeout(state.featuresVerifyTimer);
+    }
+    state.featuresVerifyTimer = null;
+  }
+
+  function checkFeaturesVerifyDispatch() {
+    if (!featuresVerifyEnabled() || state.featuresVerifyDispatched > 0 || state.featuresVerifyError
+        || state.featuresVerifyTerrain < FEATURES_VERIFY_TERRAIN_JOBS) return;
+    const mirror = global.GaiusKernelMirror;
+    const approved = !!(mirror && mirror.enabled("features"));
+    state.featuresVerifyError = "FEATURES_VERIFY_NO_DISPATCH: verify enabled but zero FEATURES jobs after "
+      + state.featuresVerifyTerrain + " completed TERRAIN jobs; featureGenerators=="
+      + state.featureGenerators.size + "; featuresMirror=" + approved;
+    if (global.console && typeof global.console.error === "function") {
+      global.console.error(state.featuresVerifyError);
+    }
+  }
+
+  function scheduleFeaturesVerifyCheck() {
+    if (!featuresVerifyEnabled() || state.featuresVerifyDispatched > 0 || state.featuresVerifyError
+        || state.featuresVerifyTerrain < FEATURES_VERIFY_TERRAIN_JOBS || state.featuresVerifyTimer !== null) return;
+    if (typeof global.setTimeout !== "function") {
+      checkFeaturesVerifyDispatch();
+      return;
+    }
+    state.featuresVerifyTimer = global.setTimeout(() => {
+      state.featuresVerifyTimer = null;
+      // A large terrain batch or its first FEATURES response may still be in flight.
+      if ([...state.pending.values()].some((job) => job.kind === "TERRAIN" || job.kind === "FEATURES")) scheduleFeaturesVerifyCheck();
+      else checkFeaturesVerifyDispatch();
+    }, FEATURES_VERIFY_GRACE_MS);
   }
 
   function urlDisabled() {
@@ -351,30 +418,43 @@
     return startHost();
   }
 
-  // The runner for the next job: {via, submit(kind, payload, opts)} or null.
-  async function runner() {
+  // Synchronous runner lookup when the shared client or local worker host is already ready.
+  function syncRunner() {
     const mode = hostMode();
     const client = mode !== "worker" ? runtimeClient() : null;
     if (client) {
       return {
         via: "runtime",
         submit: (kind, payload, opts) => client.submit(kind, payload, Object.assign({kernel: KERNEL}, opts)),
+        prime: typeof client.setPrimer === "function" ? (kind, payload) => client.setPrimer({kind, payload}, KERNEL) : null,
       };
     }
     if (mode === "shared" || (mode === "auto" && global.__gaiusKernelClient)) return null;
-    if (!(await startHost())) return null;
+    if (state.status !== "ready") return null;
     if (state.runtime) {
       const runtime = state.runtime;
       return {
         via: "host",
         submit: (kind, payload, opts) => runtime.submit(kind, payload, Object.assign({kernel: KERNEL}, opts)),
+        prime: typeof runtime.setPrimer === "function" ? (kind, payload) => runtime.setPrimer(KERNEL, {kind, payload}) : null,
       };
     }
     if (state.pool) {
       const pool = state.pool;
-      return {via: "host", submit: (kind, payload, opts) => pool.submit(kind, payload, opts)};
+      return {via: "host", submit: (kind, payload, opts) => pool.submit(kind, payload, opts),
+        prime: typeof pool.setPrimer === "function" ? (kind, payload) => pool.setPrimer({kind, payload}) : null};
     }
     return null;
+  }
+
+  // The runner for the next job: {via, submit(kind, payload, opts)} or null.
+  async function runner() {
+    const ready = syncRunner();
+    if (ready) return ready;
+    const mode = hostMode();
+    if (mode === "shared" || (mode === "auto" && global.__gaiusKernelClient)) return null;
+    if (!(await startHost())) return null;
+    return syncRunner();
   }
 
   function generatorUsable(key) {
@@ -382,7 +462,46 @@
     return !!g && !g.failed;
   }
 
+  function featuresUsable(key) {
+    const g = state.featureGenerators.get(key >>> 0);
+    return featuresEnabled() && !!g && !g.failed;
+  }
+
   // Registers (or replaces) the IR of a generator slot.
+  function registerFeatures(key, irBytes) {
+    if (!featuresEnabled() || switchedOff() || !global.GaiusWorldgenJob) return false;
+    try {
+      const handle = global.GaiusWorldgenJob.generator(key, irBytes);
+      state.featureGenerators.set(key >>> 0, {handle, failed: false, loaded: false});
+      // The runtime/pool primer makes the GFIR load run once on every worker instance. A
+      // worker that starts after this call still receives the primer; older hosts fall back to
+      // the inline reference on the first feature job.
+      const primeWith = (r) => {
+        if (!r) return;
+        try {
+          if (r.prime) {
+            if (r.prime("load_features", global.GaiusWorldgenJob.encodeLoadFeatures(handle, 0)) !== false) {
+              handle.inlineLeft = 0;
+            }
+          } else {
+            // Shared server clients from older runtimes do not expose primers; load once now.
+            // Feature jobs still carry the image on their first attempts, so a late worker is safe.
+            global.GaiusWorldgenJob.loadFeatures(r, handle, {kernel: KERNEL, retry: true}).catch(() => {});
+          }
+        } catch (_) { /* inline retry remains safe */ }
+      };
+      const ready = syncRunner();
+      if (ready) {
+        primeWith(ready);
+      } else {
+        start().then(() => runner()).then(primeWith).catch(() => {});
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   function registerGenerator(key, irBytes) {
     if (!global.GaiusWorldgenJob) return false;
     const handle = global.GaiusWorldgenJob.generator(key, irBytes);
@@ -394,14 +513,15 @@
     return error && error.message ? error.message : String(error);
   }
 
-  // A kernel refusal of one chunk's input (a neighbour biome outside the generator's table).
-  function isFallback(error) {
+  // A kernel refusal of one chunk's input (an unsupported neighbour biome or feature).
+  function isFallback(error, kind) {
     return !!error && typeof error === "object" && typeof error.message === "string"
-      && error.message.indexOf(FALLBACK_PREFIX) >= 0;
+      && (error.message.indexOf(FALLBACK_PREFIX) >= 0
+        || (kind === "FEATURES" && error.message.indexOf(FEATURES_DECLINED_PREFIX) >= 0));
   }
 
-  function isTransient(error) {
-    return !!error && typeof error === "object" && (TRANSIENT_CODES.has(error.code) || isFallback(error));
+  function isTransient(error, kind) {
+    return !!error && typeof error === "object" && (TRANSIENT_CODES.has(error.code) || isFallback(error, kind));
   }
 
   function transientError(code, message) {
@@ -438,8 +558,9 @@
     byStage[reason] = (byStage[reason] || 0) + 1;
   }
 
-  function generatorFailed(key, error) {
-    const g = state.generators.get(key >>> 0);
+  function generatorFailed(kind, key, error) {
+    const table = kind === "FEATURES" ? state.featureGenerators : state.generators;
+    const g = table.get(key >>> 0);
     if (g) g.failed = true;
     state.fallbacks++;
     fail(messageOf(error));
@@ -488,25 +609,38 @@
     state.pending.delete(job.ticket);
     stopWatchdogWhenIdle();
     const invoke = () => {
+      // Admission alone is not dispatch evidence: the codec/runtime can still refuse a
+      // mirror or disabled runner. Only a result or a worker execution response proves
+      // that FEATURES reached the transport; a normal worker decline also proves it ran.
+      if (job.kind === "FEATURES" && featuresVerifyEnabled()
+          && (ok || value && (value.code === "kernel-error" || value.code === "kernel-trap"
+            || typeof value.message === "string" && value.message.indexOf(FEATURES_DECLINED_PREFIX) >= 0))) {
+        state.featuresVerifyDispatched++;
+        cancelFeaturesVerifyCheck();
+      }
       if (ok) {
         state.completed++;
         const completedStat = state.kindStats[job.kind];
         if (completedStat) completedStat.completed++;
+        if (job.kind === "TERRAIN" && featuresVerifyEnabled()) {
+          state.featuresVerifyTerrain++;
+          scheduleFeaturesVerifyCheck();
+        }
         job.onResult(value);
-      } else if (isTransient(value)) {
+      } else if (isTransient(value, job.kind)) {
         state.transient++;
         const transientStat = state.kindStats[job.kind];
         if (transientStat) {
           transientStat.transient++;
           if (value && value.code === "timeout") transientStat.timeout++;
         }
-        if (isFallback(value)) {
-          state.ringFallbacks++;
+        if (isFallback(value, job.kind)) {
+          if (job.kind !== "FEATURES") state.ringFallbacks++;
           if (transientStat) transientStat.fallback++;
         }
         job.onError("transient:" + messageOf(value));
       } else {
-        generatorFailed(job.key, value);
+        generatorFailed(job.kind, job.key, value);
         job.onError(messageOf(value));
       }
     };
@@ -546,7 +680,12 @@
 
   // Accepts jobs again after drain (a new world in the same worker).
   function resume() {
+    if (!state.draining) return;
     state.draining = false;
+    cancelFeaturesVerifyCheck();
+    state.featuresVerifyTerrain = 0;
+    state.featuresVerifyDispatched = 0;
+    state.featuresVerifyError = "";
   }
 
   // ---- scheduling hints ----
@@ -610,9 +749,10 @@
 
   function submit(kind, key, chunkX, chunkZ, resultBytes, run, onResult, onError) {
     if (declineMirror(onError)) return;
-    const g = state.generators.get(key >>> 0);
+    const table = kind === "FEATURES" ? state.featureGenerators : state.generators;
+    const g = table.get(key >>> 0);
     if (!g || g.failed) {
-      onError("generator unavailable");
+      onError(kind === "FEATURES" ? "features generator unavailable" : "generator unavailable");
       return;
     }
     if (state.draining) {
@@ -628,6 +768,22 @@
     const stat = state.kindStats[kind] || (state.kindStats[kind] = {submitted: 0, completed: 0, fallback: 0, transient: 0, timeout: 0});
     stat.submitted++;
     ensureWatchdog();
+    const ready = syncRunner();
+    if (ready) {
+      if (ready.via === "runtime") state.viaRuntime++;
+      else state.viaHost++;
+      let promise;
+      try {
+        promise = run(ready, g.handle, jobOptions(ready.via, chunkX, chunkZ, resultBytes));
+      } catch (error) {
+        settle(job, false, error);
+        return;
+      }
+      Promise.resolve(promise).then((result) => {
+        if (result !== null) settle(job, true, result);
+      }, (error) => settle(job, false, error));
+      return;
+    }
     runner().then((r) => {
       if (job.settled) return null;
       if (!r) throw transientError("unavailable", state.reason || "worldgen kernel unavailable");
@@ -640,30 +796,41 @@
   }
 
   // Java-facing view of a chunk result: flat arrays only (no nested objects), freshly allocated
-  // so the Java side may read them later on its own thread.
-  function flatten(chunk) {
+  // so the Java side may read them later on its own thread. When `compact` is true, uniform
+  // sections omit their 4,096-entry index slice to cut bridge allocations on large render distances.
+  function flatten(chunk, compact) {
     const sections = chunk.sections;
     const paletteOffsets = new Int32Array(sections.length + 1);
     let paletteTotal = 0;
+    let nonUniformSections = 0;
     for (let i = 0; i < sections.length; i++) {
       paletteOffsets[i] = paletteTotal;
       paletteTotal += sections[i].palette.length;
+      if (sections[i].bits !== 0) nonUniformSections++;
     }
     paletteOffsets[sections.length] = paletteTotal;
     const palettes = new Int32Array(paletteTotal);
-    const indices = new Uint16Array(sections.length * 4096);
+    const compactIndices = compact === true;
+    const indices = new Uint16Array((compactIndices ? nonUniformSections : sections.length) * 4096);
     const uniform = new Int8Array(sections.length);
+    let indexOffset = 0;
     for (let i = 0; i < sections.length; i++) {
       const s = sections[i];
       palettes.set(s.palette, paletteOffsets[i]);
-      if (s.bits === 0) uniform[i] = 1;
-      else indices.set(s.indices, i * 4096);
+      if (s.bits === 0) {
+        uniform[i] = 1;
+        if (!compactIndices) indexOffset += 4096;
+      } else {
+        indices.set(s.indices, indexOffset);
+        indexOffset += 4096;
+      }
     }
     return {
       chunkX: chunk.chunkX,
       chunkZ: chunk.chunkZ,
       minY: chunk.minY,
       sectionCount: chunk.sectionCount,
+      compactIndices: compactIndices ? 1 : 0,
       paletteOffsets,
       palettes,
       indices,
@@ -697,6 +864,7 @@
     const c = config();
     const configured = c && c.noiseStoreMB != null ? Number(c.noiseStoreMB) : NaN;
     if (isFinite(configured) && configured >= 0) return configured * MB;
+    if (global.__gaiusRd32MemCap === true) return 8 * MB;
     const memory = global.navigator && global.navigator.deviceMemory;
     return memory && memory <= 4 ? 16 * MB : 32 * MB;
   }
@@ -777,9 +945,42 @@
     return ring;
   }
 
+  function submitFeatures(key, frameBytes, mode, onResult, onError, chunkX, chunkZ) {
+    if (!featuresEnabled()) {
+      onError("transient:needs-vanilla:features kernel is disabled");
+      return;
+    }
+    if (declineMirror(onError)) return;
+    const g = state.featureGenerators.get(key >>> 0);
+    if (!g || g.failed) {
+      onError("transient:features generator unavailable");
+      return;
+    }
+    const cx = Number.isFinite(chunkX) ? chunkX | 0 : 0;
+    const cz = Number.isFinite(chunkZ) ? chunkZ | 0 : 0;
+    const ready = syncRunner();
+    // If the runner is not synchronously ready yet (rare first-job host startup), detach a copy
+    // so a Wasm-backed caller view cannot alias memory that grows before async encoding.
+    const bytes = ready ? frameBytes
+      : (ArrayBuffer.isView(frameBytes)
+        ? new Uint8Array(frameBytes.buffer, frameBytes.byteOffset, frameBytes.byteLength).slice()
+        : (frameBytes instanceof ArrayBuffer ? frameBytes.slice(0) : frameBytes));
+    const chosenMode = mode === undefined ? 0 : mode;
+    const J = global.GaiusWorldgenJob;
+    const execFeatures = typeof J.featuresView === "function" ? J.featuresView : J.features;
+    submit("FEATURES", key, cx, cz, Math.max(64 * 1024, bytes && bytes.byteLength || 0),
+      (r, handle, opts) => {
+        // FEATURES has clean Java fallback on worker crash; skip main-thread retry buffer.slice(0).
+        opts.retry = false;
+        return execFeatures(r, handle, bytes, chosenMode, opts);
+      },
+      onResult, onError);
+  }
+
   function submitTerrain(key, chunkX, chunkZ, flags, beard, onResult, onError, ringBiomes) {
     const J = global.GaiusWorldgenJob;
     const keep = (flags & FLAG_KEEP_NOISE) !== 0;
+    const compact = (flags & FLAG_COMPACT_INDICES) !== 0 && global.__gaiusRd32MemCap === true;
     const kernelFlags = flags & KERNEL_FLAGS_MASK;
     const ring = ringOf(ringBiomes);
     submit("TERRAIN", key, chunkX, chunkZ, TERRAIN_RESULT_BYTES, (r, handle, opts) => J.terrain(r, handle, chunkX, chunkZ, {
@@ -788,7 +989,7 @@
       beard: beardOf(beard),
       ringBiomes: ring,
     }, opts).then((chunk) => {
-      const flat = flatten(chunk);
+      const flat = flatten(chunk, compact);
       if (keep && (kernelFlags & J.FLAG_SURFACE) === 0) flat.token = storeChunk(chunk);
       return flat;
     }), onResult, onError);
@@ -857,6 +1058,16 @@
       viaRuntime: state.viaRuntime,
       viaHost: state.viaHost,
       generators: state.generators.size,
+      featureGenerators: state.featureGenerators.size,
+      featuresEnabled: featuresEnabled(),
+      featuresVerify: {
+        enabled: featuresVerifyEnabled(),
+        terrainCompleted: state.featuresVerifyTerrain,
+        dispatched: state.featuresVerifyDispatched,
+        terrainJobThreshold: FEATURES_VERIFY_TERRAIN_JOBS,
+        graceMs: FEATURES_VERIFY_GRACE_MS,
+        error: state.featuresVerifyError,
+      },
       kept: state.store.size,
       keptBytes: state.storeBytes,
       stored: state.stored,
@@ -871,8 +1082,24 @@
     };
   }
 
+  // Lightweight snapshot for periodic FEATURES telemetry without cloning pool/runtime state.
+  function featuresTelemetry() {
+    return {
+      featuresEnabled: featuresEnabled(),
+      featuresVerify: {
+        enabled: featuresVerifyEnabled(),
+        terrainCompleted: state.featuresVerifyTerrain,
+        dispatched: state.featuresVerifyDispatched,
+        error: state.featuresVerifyError,
+      },
+      hostFallbacks: Object.fromEntries(Object.entries(state.hostFallbacks).map(([stage, reasons]) =>
+        [stage, Object.fromEntries(Object.entries(reasons))])),
+    };
+  }
+
   global.GaiusWorldgenKernel = Object.freeze({
     FLAG_KEEP_NOISE,
+    FLAG_COMPACT_INDICES,
     FALLBACK_PREFIX,
     start,
     usable,
@@ -880,7 +1107,11 @@
     switchedOff,
     hostMode,
     registerGenerator,
+    registerFeatures,
     generatorUsable,
+    featuresUsable,
+    featuresEnabled,
+    submitFeatures,
     submitTerrain,
     submitBiomes,
     submitSurface,
@@ -890,6 +1121,7 @@
     drain,
     resume,
     telemetry,
+    featuresTelemetry,
     recordHostFallback,
     vanillaTraceEnabled,
     recordVanilla,

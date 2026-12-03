@@ -46,7 +46,7 @@ public final class UiPatches {
     private UiPatches() {
     }
 
-    public static void patchEaglerServerProtocolUi(String jar, Path output) throws IOException {
+    public static void patchServerProtocolUi(String jar, Path output) throws IOException {
         ClassNode node = read(jar, "net/minecraft/client/gui/screens/ManageServerScreen.class");
         MethodNode bridge = new MethodNode(Opcodes.ACC_PUBLIC, "gaiusAddProtocolWidget",
                 "(Lnet/minecraft/client/gui/components/events/GuiEventListener;)V", null, null);
@@ -97,7 +97,7 @@ public final class UiPatches {
         writeComputeFrames(node, output);
     }
 
-    public static void patchEaglerConnectionStatusUi(String jar, Path output) throws IOException {
+    public static void patchConnectionStatusUi(String jar, Path output) throws IOException {
         ClassNode node = Files.isRegularFile(output) ? read(output)
                 : read(jar, "net/minecraft/client/gui/screens/ConnectScreen.class");
         MethodNode update = find(node, "updateStatus",

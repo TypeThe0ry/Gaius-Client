@@ -1,0 +1,92 @@
+/*
+ * LWJGL ABI, BSD-3-Clause.
+ * Gaius browser OpenAL device adapter.
+ * Device entry points use the public BrowserOpenAL bridge.
+ */
+package org.lwjgl.openal;
+
+import java.util.function.IntFunction;
+import org.lwjgl.PointerBuffer;
+import org.lwjgl.system.FunctionProviderLocal;
+
+/**
+ * Owns the selected function provider and the default device capabilities.
+ */
+public final class ALC {
+    private static FunctionProviderLocal functionProvider = BrowserOpenAL.FUNCTION_PROVIDER;
+    private static ALCCapabilities router;
+    private static final ThreadLocal<ALCCapabilities> capabilitiesTLS = new ThreadLocal<>();
+
+    private ALC() {
+    }
+
+    @create()@ {
+        create(BrowserOpenAL.FUNCTION_PROVIDER);
+    }
+
+    @create(String library)@ {
+        create(BrowserOpenAL.FUNCTION_PROVIDER);
+    }
+
+    @create(FunctionProviderLocal provider)@ {
+        functionProvider = provider == null ? BrowserOpenAL.FUNCTION_PROVIDER : provider;
+        router = createCapabilities(0L);
+        AL.init();
+    }
+
+    @destroy()@ {
+        AL.destroy();
+        capabilitiesTLS.remove();
+        router = null;
+        functionProvider = BrowserOpenAL.FUNCTION_PROVIDER;
+    }
+
+    @check(T value)@ {
+        if (value == null) {
+            throw new IllegalStateException("OpenAL browser stub is not available.");
+        }
+        return value;
+    }
+
+    @getFunctionProvider()@ {
+        return functionProvider == null ? BrowserOpenAL.FUNCTION_PROVIDER : functionProvider;
+    }
+
+    @setCapabilities(ALCCapabilities caps)@ {
+        capabilitiesTLS.set(caps);
+        if (caps != null) {
+            router = caps;
+        }
+    }
+
+    @getCapabilities()@ {
+        ALCCapabilities current = capabilitiesTLS.get();
+        if (current != null) {
+            return current;
+        }
+        if (router == null) {
+            router = createCapabilities(0L);
+        }
+        return router;
+    }
+
+    @createCapabilities(long device)@ {
+        return createCapabilities(device, BrowserOpenAL.POINTER_BUFFER_FACTORY);
+    }
+
+    // Accept the player's allocator when provided. Build a device-local table
+    // with the extensions supported by the browser backend.
+    @createCapabilities(long device, IntFunction<PointerBuffer> allocate)@ {
+        // Resolve the fallback before constructing the table.
+        IntFunction<PointerBuffer> factory = allocate == null ? BrowserOpenAL.POINTER_BUFFER_FACTORY : allocate;
+        return new ALCCapabilities(
+                getFunctionProvider(),
+                device,
+                BrowserOpenAL.ALC_EXTENSIONS,
+                factory);
+    }
+
+    @getICD()@ {
+        return getCapabilities();
+    }
+}

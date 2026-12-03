@@ -1,0 +1,221 @@
+diff --git a/crates/gaius-light-wasm/src/job.rs b/crates/gaius-light-wasm/src/job.rs
+index a57582439..304b4f87f 100644
+--- a/crates/gaius-light-wasm/src/job.rs
++++ b/crates/gaius-light-wasm/src/job.rs
+@@ -153,6 +153,14 @@ impl Kernel {
+         self.table.as_ref().map(|(epoch, _)| *epoch)
+     }
+ 
++    pub fn memcount_bytes(&self, palette: bool) -> usize {
++        if palette {
++            self.column.palette_bytes() + self.palette.capacity() * size_of::<u32>()
++        } else {
++            self.table.as_ref().map_or(0, |(_, table)| table.memory_bytes())
++        }
++    }
++
+     pub fn run(&mut self, payload: &[u8]) -> Result<Vec<u8>, KernelError> {
+         let mut r = Reader::new(payload);
+         if r.u8().map_err(truncated)? != JOB_VERSION {
+diff --git a/crates/gaius-light-wasm/src/lib.rs b/crates/gaius-light-wasm/src/lib.rs
+index b849c263d..f3065b2d5 100644
+--- a/crates/gaius-light-wasm/src/lib.rs
++++ b/crates/gaius-light-wasm/src/lib.rs
+@@ -25,6 +25,11 @@ mod exports {
+         static KERNEL: RefCell<super::job::Kernel> = RefCell::new(super::job::Kernel::new());
+     }
+ 
++    #[no_mangle]
++    pub extern "C" fn memcount_light(palette: u32) -> u32 {
++        KERNEL.with(|kernel| kernel.borrow().memcount_bytes(palette != 0) as u32)
++    }
++
+     /// # Safety
+     /// `ptr` and `len` must describe a job buffer obtained from `alloc`.
+     #[no_mangle]
+diff --git a/crates/gaius-light/src/column.rs b/crates/gaius-light/src/column.rs
+index acd17befd..ff9f1c9d6 100644
+--- a/crates/gaius-light/src/column.rs
++++ b/crates/gaius-light/src/column.rs
+@@ -243,6 +243,11 @@ impl Default for LightColumn {
+ }
+ 
+ impl LightColumn {
++    /// Backing bytes of the retained decoded palette scratch.
++    pub fn palette_bytes(&self) -> usize {
++        self.palette_scratch.capacity() * size_of::<Props>()
++    }
++
+     pub fn new() -> LightColumn {
+         LightColumn {
+             spec: ColumnSpec {
+diff --git a/crates/gaius-light/src/table.rs b/crates/gaius-light/src/table.rs
+index bc3a65645..267d3cef5 100644
+--- a/crates/gaius-light/src/table.rs
++++ b/crates/gaius-light/src/table.rs
+@@ -91,6 +91,12 @@ pub struct LightTable {
+ }
+ 
+ impl LightTable {
++    /// Backing bytes of the decoded light table, including the class-pair cache.
++    pub fn memory_bytes(&self) -> usize {
++        self.props.capacity() * size_of::<Props>() + self.faces.capacity() * size_of::<u16>()
++            + self.matrix.capacity() + self.class_occlusion.capacity()
++    }
++
+     /// A table built in memory (tests, tools): `faces[class]` are the face ids
+     /// of each class and `occludes(a, b)` fills the face matrix.
+     pub fn from_parts(
+diff --git a/crates/gaius-mesher-wasm/src/lib.rs b/crates/gaius-mesher-wasm/src/lib.rs
+index a95cb293b..4769945b1 100644
+--- a/crates/gaius-mesher-wasm/src/lib.rs
++++ b/crates/gaius-mesher-wasm/src/lib.rs
+@@ -30,6 +30,14 @@ mod exports {
+         static KERNEL: RefCell<Kernel> = RefCell::new(Kernel::new());
+     }
+ 
++    #[no_mangle]
++    pub extern "C" fn memcount_mesh(palette: u32) -> u32 {
++        if palette != 0 {
++            return 0;
++        }
++        KERNEL.with(|kernel| kernel.borrow().table_bytes() as u32)
++    }
++
+     /// # Safety
+     /// `ptr` and `len` must describe a job buffer obtained from `alloc`.
+     #[no_mangle]
+diff --git a/crates/gaius-mesher/src/job.rs b/crates/gaius-mesher/src/job.rs
+index ce4ed7f34..a6377568a 100644
+--- a/crates/gaius-mesher/src/job.rs
++++ b/crates/gaius-mesher/src/job.rs
+@@ -318,7 +318,8 @@ fn read_packed_ids(bytes: &[u8], state_count: u32, out: &mut Vec<u32>) -> Result
+         {
+             return Err(bad("packed section bit width out of range"));
+         }
+-        let expected_words = if bits == 0 { 0 } else { 4096usize.div_ceil(64 / bits) };
++        let values_per_word = 64usize.checked_div(bits);
++        let expected_words = values_per_word.map_or(0, |count| 4096usize.div_ceil(count));
+         if word_count != expected_words {
+             return Err(bad("packed section storage length mismatch"));
+         }
+@@ -351,10 +352,7 @@ fn read_packed_ids(bytes: &[u8], state_count: u32, out: &mut Vec<u32>) -> Result
+             for z in z0..=z1 {
+                 for x in x0..=x1 {
+                     let local = (y * 256 + z * 16 + x) as usize;
+-                    let id = if bits == 0 {
+-                        palette[0]
+-                    } else {
+-                        let values_per_word = 64 / bits;
++                    let id = if let Some(values_per_word) = values_per_word {
+                         let word = local / values_per_word;
+                         let shift = (local % values_per_word) * bits;
+                         let word_at = words_at + word * 8;
+@@ -371,6 +369,8 @@ fn read_packed_ids(bytes: &[u8], state_count: u32, out: &mut Vec<u32>) -> Result
+                         } else {
+                             air_id
+                         }
++                    } else {
++                        palette[0]
+                     };
+                     if id >= state_count {
+                         return Err(bad("block state id outside the model table"));
+diff --git a/crates/gaius-mesher/src/lib.rs b/crates/gaius-mesher/src/lib.rs
+index 80ae5a7dd..ca237f0df 100644
+--- a/crates/gaius-mesher/src/lib.rs
++++ b/crates/gaius-mesher/src/lib.rs
+@@ -63,6 +63,11 @@ impl Kernel {
+         self.table.as_ref().map(|t| t.epoch)
+     }
+ 
++    /// Resident decoded model table. Section job palettes are not retained.
++    pub fn table_bytes(&self) -> usize {
++        self.table.as_ref().map_or(0, |t| t.memory_bytes() + t.air_ids.capacity() * size_of::<u32>())
++    }
++
+     fn install(&mut self, bytes: &[u8]) -> Result<&ModelTable, KernelError> {
+         // Drop the old table first so the peak holds a single parsed table.
+         self.table = None;
+diff --git a/crates/gaius-noise-wasm/src/lib.rs b/crates/gaius-noise-wasm/src/lib.rs
+index 2f99170a1..6e0d52c52 100644
+--- a/crates/gaius-noise-wasm/src/lib.rs
++++ b/crates/gaius-noise-wasm/src/lib.rs
+@@ -12,6 +12,12 @@ mod exports {
+ 
+     gaius_kernel_abi::export_runtime!();
+ 
++    /// The standalone noise kernel builds and drops its samplers within each job.
++    #[no_mangle]
++    pub extern "C" fn memcount_noise(_palette: u32) -> u32 {
++        0
++    }
++
+     /// # Safety
+     /// `ptr` and `len` must describe a job buffer obtained from `alloc`.
+     #[no_mangle]
+diff --git a/crates/gaius-worldgen-wasm/src/job.rs b/crates/gaius-worldgen-wasm/src/job.rs
+index a4ebaa21f..41a11e023 100644
+--- a/crates/gaius-worldgen-wasm/src/job.rs
++++ b/crates/gaius-worldgen-wasm/src/job.rs
+@@ -255,6 +255,11 @@ pub fn clear_cache() {
+     CACHE.with(|c| c.borrow_mut().entries.clear());
+ }
+ 
++/// Selected retained table or palette bytes across this instance's generator cache.
++pub fn memcount_bytes(palette: bool) -> usize {
++    CACHE.with(|c| c.borrow().entries.iter().map(|e| e.generator.memcount_bytes(palette)).sum())
++}
++
+ fn read_beard(c: &mut Cursor) -> Result<Beard, KernelError> {
+     let flags = c.u32()?;
+     let mut affected = [0i32; 6];
+diff --git a/crates/gaius-worldgen/src/generator.rs b/crates/gaius-worldgen/src/generator.rs
+index 37e2a18e3..d86925b82 100644
+--- a/crates/gaius-worldgen/src/generator.rs
++++ b/crates/gaius-worldgen/src/generator.rs
+@@ -367,6 +367,30 @@ impl Generator {
+         }
+     }
+ 
++    /// Retained backing bytes of the main compiled density, noise and surface tables
++    /// (table), or block-state and biome ID mappings (palette). This is not the entire
++    /// generator heap: nested buffers, indexes and per-chunk scratch are excluded.
++    pub fn memcount_bytes(&self, palette: bool) -> usize {
++        fn vec_bytes<T>(v: &Vec<T>) -> usize {
++            v.capacity() * size_of::<T>()
++        }
++
++        if palette {
++            return vec_bytes(&self.states.global_ids) + vec_bytes(&self.states.flags)
++                + size_of_val(&self.states.special) + vec_bytes(&self.biomes);
++        }
++        let density = match &self.kernel {
++            Kernel::V32 { program, .. } => {
++                vec_bytes(&program.samplers) + vec_bytes(&program.noises) + vec_bytes(&program.splines)
++            }
++            Kernel::V64 { program, .. } => {
++                vec_bytes(&program.functions) + vec_bytes(&program.noises) + vec_bytes(&program.splines)
++                    + vec_bytes(&program.blended)
++            }
++        };
++        density + self.surface.as_ref().map_or(0, |surface| vec_bytes(&surface.conditions) + vec_bytes(&surface.rules))
++    }
++
+     fn special(&self, s: Special) -> u16 {
+         self.states.special[s as usize] as u16
+     }
+diff --git a/crates/gaius-worldgen-wasm/src/lib.rs b/crates/gaius-worldgen-wasm/src/lib.rs
+--- a/crates/gaius-worldgen-wasm/src/lib.rs
++++ b/crates/gaius-worldgen-wasm/src/lib.rs
+@@ -25,6 +25,11 @@ mod exports {
+ 
+     gaius_kernel_abi::export_runtime!();
+ 
++    #[no_mangle]
++    pub extern "C" fn memcount_worldgen(palette: u32) -> u32 {
++        job::memcount_bytes(palette != 0) as u32
++    }
++
+     /// # Safety
+     /// The buffer must be an allocation returned by this runtime.
+     #[no_mangle]

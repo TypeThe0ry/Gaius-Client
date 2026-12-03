@@ -10,6 +10,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.IdentityHashMap;
@@ -130,7 +131,8 @@ public final class WorldgenSeedParity {
                 }
                 index++;
             }
-            boolean generating = "terrain".equals(mode) || "full".equals(mode);
+            boolean generating = "terrain".equals(mode) || "full".equals(mode) || "genorder".equals(mode)
+                    || "feature-export".equals(mode);
             if (seed == null || universe == null || out == null
                     || !(generating || "saved".equals(mode) || "capture".equals(mode)
                             || "light-fixtures".equals(mode)) || side < 1 || side > 32
@@ -139,7 +141,7 @@ public final class WorldgenSeedParity {
                             || positions.isEmpty() || positions.size() > 4096))
                     || !("spiral".equals(order) || "shuffle".equals(order))) {
                 throw new IllegalArgumentException("usage: WorldgenSeedParity --seed <long> "
-                        + "--mode terrain|full|saved|capture|light-fixtures [--side 1..32] [--positions <file of x,z lines, "
+                        + "--mode terrain|full|genorder|feature-export|saved|capture|light-fixtures [--side 1..32] [--positions <file of x,z lines, "
                         + "terrain|full>] [--saved <region dir>, saved mode] [--level-dat <file>] "
                         + "[--capture <region dir> [--order spiral|shuffle], capture mode] --universe <dir> "
                         + "--out <json> [--label <text>]");
@@ -267,8 +269,13 @@ public final class WorldgenSeedParity {
                 PackRepository packs, Options options) {
             // Survival, normal difficulty, no commands; terrain mode skips setInitialSpawn (it
             // would generate the spawn area to FULL).
+            long registryStarted = System.nanoTime();
             WorldStem stem = ParityCompat.loadStem(packs, options.seed(), GameType.SURVIVAL, Difficulty.NORMAL,
                     false, !"full".equals(options.mode()));
+            if ("feature-export".equals(options.mode())) {
+                System.out.println("FEATURES_BAKE phase=registry-load ms="
+                        + ((System.nanoTime() - registryStarted) / 1_000_000L));
+            }
             return new ParityServer(thread, access, packs, stem, options);
         }
 
@@ -305,7 +312,9 @@ public final class WorldgenSeedParity {
             long generationNanos = 0;
             String savedSpawn = "null";
             String blockDiff = "null";
-            if ("light-fixtures".equals(options.mode())) {
+            if ("feature-export".equals(options.mode())) {
+                generationNanos = featureExport(level);
+            } else if ("light-fixtures".equals(options.mode())) {
                 generationNanos = lightFixtures(level, chunkLines, blocksAggregate, biomesAggregate,
                         stateNames, biomeNames);
             } else if ("saved".equals(options.mode())) {
@@ -322,6 +331,8 @@ public final class WorldgenSeedParity {
             } else if ("capture".equals(options.mode())) {
                 generationNanos = capture(level, origin, chunkLines, blocksAggregate, biomesAggregate,
                         stateNames, biomeNames);
+            } else if ("genorder".equals(options.mode())) {
+                generationNanos = genOrder(level, origin);
             } else {
                 ChunkStatus status = "terrain".equals(options.mode()) ? ParityCompat.TERRAIN : ChunkStatus.FULL;
                 List<ChunkPos> positions = options.positions();
@@ -455,6 +466,106 @@ public final class WorldgenSeedParity {
             json.append("\n  ]\n}\n");
             Files.createDirectories(options.out().toAbsolutePath().getParent());
             Files.writeString(options.out(), json, StandardCharsets.UTF_8);
+        }
+
+        /**
+         * genorder mode: the explicit request list of -Dgaius.genorder.ops (F x z / U x z lines, run strictly in
+         * order through blocking getChunk calls, the same request loop the Wasm server runs) and a text dump of
+         * every U chunk in -Dgaius.genorder.dump (GenOrder263 in port/mc/shared/renderpearl-1). Reflection keeps the
+         * harness compiling for the profiles that have no GenOrder263.
+         */
+        private long genOrder(ServerLevel level, ChunkPos origin) throws IOException {
+            String ops = Files.readString(Path.of(System.getProperty("gaius.genorder.ops")), StandardCharsets.UTF_8);
+            Path dumpFile = Path.of(System.getProperty("gaius.genorder.dump"));
+            String rawDumpProperty = System.getProperty("gaius.genorder.rawDumpDir");
+            Path rawDumpDir = rawDumpProperty == null ? null : Path.of(rawDumpProperty);
+            if (rawDumpDir != null) {
+                Files.createDirectories(rawDumpDir);
+            }
+            StringBuilder all = new StringBuilder();
+            all.append("ORIGIN ").append(ParityCompat.x(origin)).append(' ').append(ParityCompat.z(origin)).append('\n');
+            long started = System.nanoTime();
+            try {
+                Class<?> go = Class.forName("dev.gaius.browser.kernel.worldgen.GenOrder263");
+                Class<?> sinkType = Class.forName("dev.gaius.browser.kernel.worldgen.GenOrder263$Sink");
+                go.getMethod("resetState").invoke(null);
+                Object sink = java.lang.reflect.Proxy.newProxyInstance(go.getClassLoader(), new Class<?>[] {sinkType},
+                        (proxy, method, args) -> {
+                            if (method.getName().equals("chunk")) {
+                                String record = (String) args[1];
+                                if (rawDumpDir != null) {
+                                    record = writeRawBytes(record, rawDumpDir);
+                                }
+                                all.append("OP ").append(args[0]).append('\n').append(record);
+                            } else if (method.getName().equals("log")) {
+                                System.out.println("GENORDER " + args[0]);
+                            }
+                            return null;
+                        });
+                Object summary = go.getMethod("run", ServerLevel.class, String.class, sinkType).invoke(null, level, ops, sink);
+                try {
+                    // WP10 diagnostic (FEATURES suffix handoff), present only when the run compiled it in
+                    Class.forName("dev.gaius.browser.kernel.worldgen.FeaturesHotSpot263").getMethod("finish").invoke(null);
+                } catch (ClassNotFoundException absent) {
+                    // not compiled in
+                }
+                all.append("TABLE\n").append(go.getMethod("stateTable").invoke(null)).append("ENDTABLE\n");
+                all.append("SUMMARY ").append(summary).append('\n');
+                System.out.println("GENORDER_SUMMARY " + summary);
+            } catch (java.lang.reflect.InvocationTargetException exception) {
+                throw new IllegalStateException("genorder run failed", exception.getCause());
+            } catch (ReflectiveOperationException exception) {
+                throw new IllegalStateException("genorder run failed", exception);
+            }
+            Files.createDirectories(dumpFile.toAbsolutePath().getParent());
+            Files.writeString(dumpFile, all, StandardCharsets.UTF_8);
+            return System.nanoTime() - started;
+        }
+
+        private String writeRawBytes(String record, Path rawDumpDir) throws IOException {
+            String chunkX = null;
+            String chunkZ = null;
+            boolean wroteRaw = false;
+            StringBuilder text = new StringBuilder(record.length());
+            String[] lines = record.split("\\n", -1);
+            for (int index = 0; index < lines.length; index++) {
+                String line = lines[index];
+                if (line.startsWith("CHUNK ")) {
+                    String[] fields = line.split(" ", 4);
+                    chunkX = fields[1];
+                    chunkZ = fields[2];
+                }
+                if (line.startsWith("RAW_BYTES ")) {
+                    if (chunkX == null || chunkZ == null) {
+                        throw new IOException("raw NBT bytes precede chunk coordinates");
+                    }
+                    byte[] bytes = Base64.getDecoder().decode(line.substring("RAW_BYTES ".length()));
+                    Path file = rawDumpDir.resolve("chunk_" + chunkX + "_" + chunkZ + ".nbt.gz");
+                    try (var compressed = new java.util.zip.GZIPOutputStream(Files.newOutputStream(file))) {
+                        compressed.write(bytes);
+                    }
+                    wroteRaw = true;
+                } else if (index + 1 < lines.length || !line.isEmpty()) {
+                    text.append(line).append('\n');
+                }
+            }
+            if (!wroteRaw) {
+                throw new IOException("exact raw NBT bytes missing for " + chunkX + "," + chunkZ);
+            }
+            return text.toString();
+        }
+
+        private long featureExport(ServerLevel level) {
+            long started = System.nanoTime();
+            try {
+                Class<?> harness = Class.forName("dev.gaius.parity.FeaturesBakeHarness");
+                harness.getMethod("run", ServerLevel.class).invoke(null, level);
+            } catch (java.lang.reflect.InvocationTargetException exception) {
+                throw new IllegalStateException("feature export failed", exception.getCause());
+            } catch (ReflectiveOperationException exception) {
+                throw new IllegalStateException("feature export harness is unavailable", exception);
+            }
+            return System.nanoTime() - started;
         }
 
         private static void addChunk(List<String> chunkLines, MessageDigest blocksAggregate,

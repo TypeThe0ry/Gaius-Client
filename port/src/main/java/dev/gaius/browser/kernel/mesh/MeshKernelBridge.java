@@ -5,9 +5,11 @@ import org.teavm.jso.typedarrays.Int32Array;
 import org.teavm.jso.typedarrays.Int16Array;
 import org.teavm.jso.typedarrays.Float32Array;
 import dev.gaius.browser.JsArrays;
+import dev.gaius.browser.JsBatch;
 import dev.gaius.browser.HostLoop;
 import dev.gaius.browser.BrowserRenderScheduler;
 import dev.gaius.browser.render.BrowserMeshInstallQueue;
+import java.util.IdentityHashMap;
 import org.teavm.jso.JSBody;
 import org.teavm.jso.JSFunctor;
 import org.teavm.jso.JSObject;
@@ -33,9 +35,10 @@ import org.teavm.jso.JSObject;
  * is where the drainer times out jobs the kernel never answered.</p>
  */
 public final class MeshKernelBridge {
-    private static final boolean FAST_SNAPSHOT_ENABLED = fastSnapshotEnabledJs(MeshProfile.PROFILE == 2);
-    private static final boolean SNAPSHOT_CHECK_ENABLED = snapshotCheckEnabledJs(MeshProfile.PROFILE == 2);
-    private static final boolean SNAPSHOT_TIMING_ENABLED = snapshotTimingEnabledJs(MeshProfile.PROFILE == 2);
+    private static final boolean RD32_PROFILE = rd32ProfileJs();
+    private static final boolean FAST_SNAPSHOT_ENABLED = fastSnapshotEnabledJs(RD32_PROFILE);
+    private static final boolean SNAPSHOT_CHECK_ENABLED = snapshotCheckEnabledJs(RD32_PROFILE);
+    private static final boolean SNAPSHOT_TIMING_ENABLED = snapshotTimingEnabledJs(RD32_PROFILE);
     /** Header ints of a submitted job (mirrors HEADER in mesh-kernel-job.js). */
     public static final int H_TICKET = 0;
     public static final int H_EPOCH = 1;
@@ -89,6 +92,9 @@ public final class MeshKernelBridge {
     private static long snapshotNanos;
     private static long installNanos;
     private static int sinceLastPublish;
+    private static boolean facadeReadyConfirmed;
+    private static int confirmedTableEpoch = Integer.MIN_VALUE;
+    private static final IdentityHashMap<JSObject, int[]> RECORD_META_CACHE = new IdentityHashMap<>();
 
     private MeshKernelBridge() {
     }
@@ -102,6 +108,9 @@ public final class MeshKernelBridge {
     public static boolean ready() {
         if (disabled || !dev.gaius.browser.kernel.KernelMirror.enabled("mesher")) {
             return false;
+        }
+        if (JsBatch.enabled() && facadeReadyConfirmed && wakeInstalled) {
+            return true;
         }
         boolean ready;
         try {
@@ -118,6 +127,9 @@ public final class MeshKernelBridge {
             wakeInstalled = true;
             installWake(MeshKernelBridge::onWake);
         }
+        if (ready && JsBatch.enabled()) {
+            facadeReadyConfirmed = true;
+        }
         return ready;
     }
 
@@ -130,6 +142,9 @@ public final class MeshKernelBridge {
     public static void disable(String reason) {
         if (!disabled) {
             disabled = true;
+            facadeReadyConfirmed = false;
+            confirmedTableEpoch = Integer.MIN_VALUE;
+            RECORD_META_CACHE.clear();
             System.out.println("[mesh-kernel] disabled, sections use the vanilla compiler: " + reason);
             try {
                 facadeDisable(reason);
@@ -204,6 +219,11 @@ public final class MeshKernelBridge {
         recordSnapshotCheckJs(sx, sy, sz, firstDifference, legacyLength, fastLength);
     }
 
+    /** True on the 26.3 profile, read from the staged kernel table so the legacy set needs no MeshProfile. */
+    @JSBody(script = "var g = typeof globalThis !== 'undefined' ? globalThis : self;"
+            + "return !!(g.__gaiusKernelSemantics && g.__gaiusKernelSemantics.profile === '26.3');")
+    private static native boolean rd32ProfileJs();
+
     @JSBody(params = "rd32Profile", script = "var g = typeof globalThis !== 'undefined' ? globalThis : self;"
             + "return rd32Profile && !!(g.__gaiusLauncherFlags && g.__gaiusLauncherFlags.meshSnapshotCheck === true);")
     private static native boolean snapshotCheckEnabledJs(boolean rd32Profile);
@@ -253,6 +273,8 @@ public final class MeshKernelBridge {
      * still comes back as a "cancelled" record, so the drainer settles its bookkeeping.
      */
     public static void cancelAll() {
+        confirmedTableEpoch = Integer.MIN_VALUE;
+        RECORD_META_CACHE.clear();
         try {
             facadeCancelAll();
         } catch (RuntimeException ignored) {
@@ -309,7 +331,14 @@ public final class MeshKernelBridge {
     }
 
     public static boolean hasTable(int epoch) {
-        return facadeHasTable(epoch);
+        if (JsBatch.enabled() && confirmedTableEpoch == epoch) {
+            return true;
+        }
+        boolean has = facadeHasTable(epoch);
+        if (has && JsBatch.enabled()) {
+            confirmedTableEpoch = epoch;
+        }
+        return has;
     }
 
     /**
@@ -353,7 +382,12 @@ public final class MeshKernelBridge {
             return false;
         }
         try {
-            return facadeSetTable(bytes, length, epoch);
+            confirmedTableEpoch = Integer.MIN_VALUE;
+            boolean ok = facadeSetTable(bytes, length, epoch);
+            if (ok && JsBatch.enabled()) {
+                confirmedTableEpoch = epoch;
+            }
+            return ok;
         } catch (RuntimeException error) {
             noteFailure("model table rejected: " + error);
             return false;
@@ -385,26 +419,87 @@ public final class MeshKernelBridge {
 
     /** Next finished record, or null. */
     public static JSObject poll() {
+        if (JsBatch.enabled() && JsArrays.LINEAR_MEMORY) {
+            int metaAddr = JsArrays.scratch(44);
+            JSObject record = facadePollWithMetaJs(metaAddr);
+            if (record != null) {
+                int[] meta = new int[11];
+                for (int i = 0; i < 11; i++) {
+                    meta[i] = JsArrays.getInt32(metaAddr + (i << 2));
+                }
+                if (RECORD_META_CACHE.size() >= 256) {
+                    RECORD_META_CACHE.clear();
+                }
+                RECORD_META_CACHE.put(record, meta);
+            }
+            return record;
+        }
         return facadePoll();
     }
+
+    private static int[] cachedMeta(JSObject record) {
+        return (record == null || RECORD_META_CACHE.isEmpty()) ? null : RECORD_META_CACHE.get(record);
+    }
+
+    @JSBody(params = "metaAddr", script = ""
+            + "var scope = typeof globalThis !== 'undefined' ? globalThis : self;"
+            + "var kernel = scope.__gaiusMeshKernel;"
+            + "if (!kernel) return null;"
+            + "var record = kernel.poll();"
+            + "if (!record) return null;"
+            + "var linear = scope.__gaiusLinear;"
+            + "if (!linear.i32.length) linear.refresh();"
+            + "var i32 = linear.i32, baseIdx = (metaAddr >>> 2);"
+            + "i32[baseIdx] = record.ticket | 0;"
+            + "i32[baseIdx + 1] = record.status | 0;"
+            + "i32[baseIdx + 2] = record.visLo | 0;"
+            + "i32[baseIdx + 3] = record.visHi | 0;"
+            + "i32[baseIdx + 4] = record.detail | 0;"
+            + "var quads = record.quads;"
+            + "i32[baseIdx + 5] = quads ? (quads[0] | 0) : 0;"
+            + "i32[baseIdx + 6] = quads ? (quads[1] | 0) : 0;"
+            + "i32[baseIdx + 7] = quads ? (quads[2] | 0) : 0;"
+            + "var res = record.result, layers = res && res.layers;"
+            + "i32[baseIdx + 8] = layers && layers.solid && layers.solid.vertices ? layers.solid.vertices.byteLength : -1;"
+            + "i32[baseIdx + 9] = layers && layers.cutout && layers.cutout.vertices ? layers.cutout.vertices.byteLength : -1;"
+            + "i32[baseIdx + 10] = layers && layers.translucent && layers.translucent.vertices ? layers.translucent.vertices.byteLength : -1;"
+            + "return record;")
+    private static native JSObject facadePollWithMetaJs(int metaAddr);
 
     /**
      * Java is done with {@code record} (its vertices and order were copied out, or it will never be
      * installed): the facade hands the result buffer back to a kernel worker for reuse. No accessor
      * may read the record afterwards.
      */
+    public static void release(JSObject record) {
+        if (record != null && !RECORD_META_CACHE.isEmpty()) {
+            RECORD_META_CACHE.remove(record);
+        }
+        releaseJs(record);
+    }
+
     @JSBody(params = "record", script = "var g = typeof globalThis !== 'undefined' ? globalThis : self;"
             + "var k = g.__gaiusMeshKernel;"
             + "if (record && k && typeof k.release === 'function') k.release(record);")
-    public static native void release(JSObject record);
+    private static native void releaseJs(JSObject record);
 
     // --- record accessors ----------------------------------------------------------------------
 
+    public static int ticket(JSObject record) {
+        int[] meta = cachedMeta(record);
+        return meta != null ? meta[0] : ticketJs(record);
+    }
+
     @JSBody(params = "record", script = "return record.ticket | 0;")
-    public static native int ticket(JSObject record);
+    private static native int ticketJs(JSObject record);
+
+    public static int status(JSObject record) {
+        int[] meta = cachedMeta(record);
+        return meta != null ? meta[1] : statusJs(record);
+    }
 
     @JSBody(params = "record", script = "return record.status | 0;")
-    public static native int status(JSObject record);
+    private static native int statusJs(JSObject record);
 
     @JSBody(params = "record", script = "return record.code ? String(record.code) : '';")
     public static native String code(JSObject record);
@@ -412,17 +507,40 @@ public final class MeshKernelBridge {
     @JSBody(params = "record", script = "return record.message ? String(record.message) : '';")
     public static native String message(JSObject record);
 
+    public static int quadCount(JSObject record, int layer) {
+        int[] meta = cachedMeta(record);
+        if (meta != null && layer >= 0 && layer <= 2) {
+            return meta[5 + layer];
+        }
+        return quadCountJs(record, layer);
+    }
+
     @JSBody(params = {"record", "layer"}, script = "return record.quads[layer] | 0;")
-    public static native int quadCount(JSObject record, int layer);
+    private static native int quadCountJs(JSObject record, int layer);
+
+    public static int visibilityLo(JSObject record) {
+        int[] meta = cachedMeta(record);
+        return meta != null ? meta[2] : visibilityLoJs(record);
+    }
 
     @JSBody(params = "record", script = "return record.visLo | 0;")
-    public static native int visibilityLo(JSObject record);
+    private static native int visibilityLoJs(JSObject record);
+
+    public static int visibilityHi(JSObject record) {
+        int[] meta = cachedMeta(record);
+        return meta != null ? meta[3] : visibilityHiJs(record);
+    }
 
     @JSBody(params = "record", script = "return record.visHi | 0;")
-    public static native int visibilityHi(JSObject record);
+    private static native int visibilityHiJs(JSObject record);
+
+    public static int detail(JSObject record) {
+        int[] meta = cachedMeta(record);
+        return meta != null ? meta[4] : detailJs(record);
+    }
 
     @JSBody(params = "record", script = "return record.detail | 0;")
-    public static native int detail(JSObject record);
+    private static native int detailJs(JSObject record);
 
     /**
      * Copies the vanilla BLOCK vertices of {@code layer} into {@code target} at {@code offset};
@@ -472,12 +590,20 @@ public final class MeshKernelBridge {
     private static native int copyVerticesLinearJs(JSObject record, int layer, int address, int capacity);
 
     /** Bytes of vanilla BLOCK vertices the record holds for {@code layer}; -1 when absent. */
+    public static int vertexBytes(JSObject record, int layer) {
+        int[] meta = cachedMeta(record);
+        if (meta != null && layer >= 0 && layer <= 2) {
+            return meta[8 + layer];
+        }
+        return vertexBytesJs(record, layer);
+    }
+
     @JSBody(params = {"record", "layer"}, script = ""
             + "var names = ['solid', 'cutout', 'translucent'];"
             + "if (!record.result) return -1;"
             + "var l = record.result.layers[names[layer]];"
             + "return l && l.vertices ? l.vertices.byteLength : -1;")
-    public static native int vertexBytes(JSObject record, int layer);
+    private static native int vertexBytesJs(JSObject record, int layer);
 
     /** Copies the translucent quad order (farthest first) into {@code target}; -1 when absent. */
     @JSBody(params = {"record", "target"}, script = ""
@@ -549,6 +675,9 @@ public final class MeshKernelBridge {
     private static native boolean facadeSubmitJs(Int32Array header, Int16Array ids, Int8Array light, Int8Array quarts, Int32Array palette, Int8Array swamp, Float32Array floats, Int32Array packed, int packedLength);
 
     private static boolean facadeSubmit(int[] header, short[] ids, byte[] light, byte[] quarts, int[] palette, byte[] swamp, float[] floats, int[] packed, int packedLength) {
+        if (JsBatch.enabled() && JsArrays.LINEAR_MEMORY) {
+            return facadeSubmitLinear(false, header, ids, null, light, quarts, palette, swamp, floats, packed, packedLength);
+        }
         return facadeSubmitJs(JsArrays.int32(header), JsArrays.int16(ids), JsArrays.int8(light), JsArrays.int8(quarts), JsArrays.int32(palette), JsArrays.int8(swamp), JsArrays.float32(floats), JsArrays.int32(packed), packedLength);
     }
 
@@ -559,8 +688,88 @@ public final class MeshKernelBridge {
     private static native boolean facadeSubmitWideJs(Int32Array header, Int32Array ids, Int8Array light, Int8Array quarts, Int32Array palette, Int8Array swamp, Float32Array floats, Int32Array packed, int packedLength);
 
     private static boolean facadeSubmitWide(int[] header, int[] ids, byte[] light, byte[] quarts, int[] palette, byte[] swamp, float[] floats, int[] packed, int packedLength) {
+        if (JsBatch.enabled() && JsArrays.LINEAR_MEMORY) {
+            return facadeSubmitLinear(true, header, null, ids, light, quarts, palette, swamp, floats, packed, packedLength);
+        }
         return facadeSubmitWideJs(JsArrays.int32(header), JsArrays.int32(ids), JsArrays.int8(light), JsArrays.int8(quarts), JsArrays.int32(palette), JsArrays.int8(swamp), JsArrays.float32(floats), JsArrays.int32(packed), packedLength);
     }
+
+    private static boolean facadeSubmitLinear(boolean wide, int[] header, short[] ids16, int[] ids32,
+            byte[] light, byte[] quarts, int[] palette, byte[] swamp, float[] floats, int[] packed, int packedLength) {
+        int hdrLen = header.length;
+        int idsLen = wide ? ids32.length : ids16.length;
+        int lightLen = light.length;
+        int quartsLen = quarts.length;
+        int palLen = palette.length;
+        int swampLen = swamp.length;
+        int floatsLen = floats.length;
+        int packedLen = packed == null ? 0 : Math.min(packed.length, Math.max(0, packedLength));
+        int off = 72; // 18-int descriptor header
+        int hdrOff = off; off += hdrLen << 2;
+        int idsOff = off; off += ((wide ? (idsLen << 2) : (idsLen << 1)) + 3) & ~3;
+        int lightOff = off; off += (lightLen + 3) & ~3;
+        int quartsOff = off; off += (quartsLen + 3) & ~3;
+        int palOff = off; off += palLen << 2;
+        int swampOff = off; off += (swampLen + 3) & ~3;
+        int floatsOff = off; off += floatsLen << 2;
+        int packedOff = off; off += packedLen << 2;
+        int base = JsArrays.scratch(off);
+        JsArrays.putInt32(base, wide ? 1 : 0);
+        JsArrays.putInt32(base + 4, packedLength);
+        JsArrays.putInt32(base + 8, hdrOff);
+        JsArrays.putInt32(base + 12, hdrLen);
+        JsArrays.putInt32(base + 16, idsOff);
+        JsArrays.putInt32(base + 20, idsLen);
+        JsArrays.putInt32(base + 24, lightOff);
+        JsArrays.putInt32(base + 28, lightLen);
+        JsArrays.putInt32(base + 32, quartsOff);
+        JsArrays.putInt32(base + 36, quartsLen);
+        JsArrays.putInt32(base + 40, palOff);
+        JsArrays.putInt32(base + 44, palLen);
+        JsArrays.putInt32(base + 48, swampOff);
+        JsArrays.putInt32(base + 52, swampLen);
+        JsArrays.putInt32(base + 56, floatsOff);
+        JsArrays.putInt32(base + 60, floatsLen);
+        JsArrays.putInt32(base + 64, packedOff);
+        JsArrays.putInt32(base + 68, packed == null ? -1 : packedLen);
+        JsArrays.writeInt32At(base + hdrOff, header, 0, hdrLen);
+        if (wide) {
+            JsArrays.writeInt32At(base + idsOff, ids32, 0, idsLen);
+        } else {
+            JsArrays.writeInt16At(base + idsOff, ids16, 0, idsLen);
+        }
+        JsArrays.writeInt8At(base + lightOff, light, 0, lightLen);
+        JsArrays.writeInt8At(base + quartsOff, quarts, 0, quartsLen);
+        JsArrays.writeInt32At(base + palOff, palette, 0, palLen);
+        JsArrays.writeInt8At(base + swampOff, swamp, 0, swampLen);
+        JsArrays.writeFloat32At(base + floatsOff, floats, 0, floatsLen);
+        if (packedLen > 0) {
+            JsArrays.writeInt32At(base + packedOff, packed, 0, packedLen);
+        }
+        return facadeSubmitLinearJs(base);
+    }
+
+    @JSBody(params = "baseAddr", script = ""
+            + "const scope = typeof globalThis !== 'undefined' ? globalThis : self;"
+            + "const meshKernel = scope.__gaiusMeshKernel;"
+            + "if (!meshKernel) return false;"
+            + "const linear = scope.__gaiusLinear;"
+            + "if (!linear.i32.length) linear.refresh();"
+            + "const baseByte = baseAddr >>> 0, desc = linear.i32, descIdx = baseByte >>> 2;"
+            + "const wide = desc[descIdx] !== 0, packedLength = desc[descIdx + 1] | 0;"
+            + "const hdr = linear.i32.subarray((baseByte + desc[descIdx + 2]) >>> 2, ((baseByte + desc[descIdx + 2]) >>> 2) + desc[descIdx + 3]);"
+            + "const ids = wide"
+            + "  ? linear.i32.subarray((baseByte + desc[descIdx + 4]) >>> 2, ((baseByte + desc[descIdx + 4]) >>> 2) + desc[descIdx + 5])"
+            + "  : linear.i16.subarray((baseByte + desc[descIdx + 4]) >>> 1, ((baseByte + desc[descIdx + 4]) >>> 1) + desc[descIdx + 5]);"
+            + "const light = linear.i8.subarray(baseByte + desc[descIdx + 6], baseByte + desc[descIdx + 6] + desc[descIdx + 7]);"
+            + "const quarts = linear.i8.subarray(baseByte + desc[descIdx + 8], baseByte + desc[descIdx + 8] + desc[descIdx + 9]);"
+            + "const pal = linear.i32.subarray((baseByte + desc[descIdx + 10]) >>> 2, ((baseByte + desc[descIdx + 10]) >>> 2) + desc[descIdx + 11]);"
+            + "const swamp = linear.i8.subarray(baseByte + desc[descIdx + 12], baseByte + desc[descIdx + 12] + desc[descIdx + 13]);"
+            + "const floats = linear.f32.subarray((baseByte + desc[descIdx + 14]) >>> 2, ((baseByte + desc[descIdx + 14]) >>> 2) + desc[descIdx + 15]);"
+            + "const packedLen = desc[descIdx + 17] | 0;"
+            + "const packed = packedLen < 0 ? null : linear.i32.subarray((baseByte + desc[descIdx + 16]) >>> 2, ((baseByte + desc[descIdx + 16]) >>> 2) + packedLen);"
+            + "return meshKernel.submitJob(hdr, ids, light, quarts, pal, swamp, floats, packed, packedLength) === true;")
+    private static native boolean facadeSubmitLinearJs(int baseAddr);
 
     @JSBody(script = "var g = typeof globalThis !== 'undefined' ? globalThis : self;"
             + "var k = g.__gaiusMeshKernel;"
