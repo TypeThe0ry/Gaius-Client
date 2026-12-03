@@ -54,16 +54,39 @@ mkdir -p "$work" "$libraries"
 
 manifest_url="https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
 curl_with_retries() {
+  # The manifest/metadata, user-owned client inputs, libraries and asset objects
+  # use these four hosts. Other Minecraft hosts allowed by the shared helper
+  # are outside this entry point's download scope.
+  case "$1" in
+    https://piston-meta.mojang.com/*|https://piston-data.mojang.com/*|\
+    https://libraries.minecraft.net/*|https://resources.download.minecraft.net/*) ;;
+    *) echo "Refusing a Minecraft URL outside the fetch-version download hosts" >&2; return 1 ;;
+  esac
   gaius_mojang_curl "$1" --http1.1 \
     --retry 10 --retry-all-errors --retry-delay 2 --connect-timeout 20 "${@:2}"
 }
 
-version_url="$(
+version_entry="$(
   curl_with_retries "$manifest_url" |
-    jq -er --arg version "$version" \
-      '.versions[] | select(.id == $version) | .url'
-)"
-curl_with_retries "$version_url" -o "$metadata"
+    jq -ec --arg version "$version" '
+      [.versions[] | select(.id == $version)]
+      | select(length == 1) | .[0]
+      | select((.url | type) == "string" and (.sha1 | type) == "string")
+      | select(.sha1 | length == 40 and test("^[0-9a-f]{40}$"))'
+)" || { echo "Missing, duplicate or invalid manifest entry for $version" >&2; exit 1; }
+version_url=$(jq -er '.url' <<<"$version_entry")
+version_sha1=$(jq -er '.sha1' <<<"$version_entry")
+(
+  temporary=$(mktemp "$work/.version.json.XXXXXXXX")
+  trap 'rm -f -- "$temporary"' EXIT
+  curl_with_retries "$version_url" -o "$temporary"
+  actual_sha1=$(gaius_sha1_file "$temporary")
+  if [[ "$actual_sha1" != "$version_sha1" ]]; then
+    echo "SHA-1 mismatch for $version version metadata: expected $version_sha1, got $actual_sha1" >&2
+    exit 1
+  fi
+  mv -- "$temporary" "$metadata"
+)
 
 download_from_metadata() {
   local key="$1"

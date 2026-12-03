@@ -10,11 +10,11 @@ import sys
 import tempfile
 from time import sleep
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
 RECIPES = Path(__file__).resolve().parent
-sys.path.insert(0, str(RECIPES.parent / "tools"))
+sys.path[:0] = [str(RECIPES), str(RECIPES.parent / "tools")]
+from locked_source import read_source, source_pins
 from make_source_patches import apply_script
 
 PACKAGE = "org/teavm/classlib/java"
@@ -40,36 +40,19 @@ WASMGC_263_OVERRIDES = (
     "util/zip/TInflaterInputStream",
 )
 
-# Public Gaius-Client source blobs, not classes. Keep the original source bytes
-# (including Apache attribution and javac line numbers) out of the public tree.
-JSPI_BLOBS = "https://api.github.com/repos/TypeThe0ry/Gaius-Client/git/blobs/"
-JSPI = {
-    f"{PACKAGE}/lang/TJspiThreadSupport.java": (
-        "747408df8722cb1cbe561d21ebf16275d7635e1b", 40809,
-        "7aac4d7f4589e9b66d7a1f68f8282f1b3c7b38696bed984cbdf5f86b43b0b3db"),
-    f"{PACKAGE}/util/concurrent/locks/TLockSupport.java": (
-        "577d78acb2b3875365eb2f3b1e710752957f912b", 2294,
-        "6461650cb9d7302ac3f193a9ebbba1ce7a4398e1e57553e9ce3b3a70530666d7"),
-}
-
-
 def jspi_sources(cache, out=None):
     """Prefetch into cache, or stage both verified files from cache without networking."""
     pending = {}
-    for name, (blob, size, digest) in JSPI.items():
+    for pin in source_pins('jspi'):
+        name, size, digest = pin['path'], pin['bytes'], pin['sha256']
         cached = cache / digest
         if cached.exists():
             with cached.open("rb") as stream:
                 data = stream.read(size + 1)
         elif out is None:
-            request = Request(JSPI_BLOBS + blob + "?format=raw", headers={
-                "Accept": "application/vnd.github.raw+json", "X-GitHub-Api-Version": "2022-11-28",
-                "User-Agent": "Gaius-classlib-source-recipe",
-            })
             for attempt in range(3):
                 try:
-                    with urlopen(request, timeout=30) as response:
-                        data = response.read(size + 1)
+                    data = read_source(pin, "Gaius-classlib-source-recipe")
                     break
                 except HTTPError as error:
                     error.close()

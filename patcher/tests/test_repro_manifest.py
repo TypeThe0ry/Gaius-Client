@@ -3,10 +3,13 @@
 import hashlib
 import json
 import platform
+import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+
+from local_metadata_fixture import local_metadata_env
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,6 +35,12 @@ class ReproManifestTest(unittest.TestCase):
         version = subprocess.check_output(cls.cli + ["version"], cwd=ROOT, text=True).splitlines()[0].split()[1]
         cls.filename = f"expected-{version}-{OS}.json"
         cls.patcher_version = version
+        source = Path(classes) / "source"
+        cls.profiles = source / "port" / "versions"
+        shutil.copytree(ROOT / "port" / "versions", cls.profiles)
+        (source / "patcher").mkdir()
+        shutil.copyfile(ROOT / "patcher" / "toolchain.lock", source / "patcher" / "toolchain.lock")
+        cls.env = local_metadata_env(source, Path(classes) / "metadata", versions=(GAME, OTHER_GAME))
 
     def setUp(self):
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="repro-")))
@@ -59,8 +68,8 @@ class ReproManifestTest(unittest.TestCase):
         self.reference = self.base / self.filename
 
     def run_cli(self, *args, code, phase):
-        result = subprocess.run(self.cli + [str(arg) for arg in args] + ["--json-progress"], cwd=ROOT,
-                                capture_output=True, text=True, check=False)
+        command = self.cli + [str(arg) for arg in args] + ["--json-progress", "--profiles", str(self.profiles)]
+        result = subprocess.run(command, cwd=ROOT, env=self.env, capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         self.assertEqual(len(result.stdout.splitlines()), 1, result.stdout)
         event = json.loads(result.stdout)

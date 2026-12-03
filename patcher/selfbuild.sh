@@ -15,6 +15,7 @@ shift
 case $version in 26.3|26.2|1.21.11) ;; *) usage; exit 2 ;; esac
 
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+source "$root/port/scripts/version-profile.sh"
 launcher= output= provision_only=false offline=false terms=() relay=()
 while (($#)); do
     case $1 in
@@ -38,6 +39,16 @@ if [[ $output == "$root" || $root == "$output/"* || $output == "$root/"* \
         || ( -n $launcher && ( $output == "$launcher" || $launcher == "$output/"* || $output == "$launcher/"* ) ) ]]; then
     printf 'The output must be outside the source and launcher trees.\n' >&2
     exit 2
+fi
+if [[ $offline == false ]]; then
+    if [[ ${GAIUS_BUILD_OFFLINE:-false} == true ]]; then
+        echo 'GAIUS_BUILD_OFFLINE=true requires an already provisioned output and --offline.' >&2
+        exit 2
+    fi
+    if [[ $provision_only == false && ${GAIUS_RUST_ONLINE:-false} != true ]]; then
+        echo 'Rust provisioning requires --provision or GAIUS_RUST_ONLINE=true. Use --offline with an already provisioned output.' >&2
+        exit 2
+    fi
 fi
 if [[ $offline == true ]]; then
     [[ -d $output/work ]] || { printf 'Provision tools in %s first.\n' "$output" >&2; exit 2; }
@@ -86,6 +97,8 @@ export PATH="$node_bin:$PATH"
 
 rust=$(jq -er '.wasm.kernel.rustc | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' "$lock")
 export RUSTUP_HOME="$output/rustup" CARGO_HOME="$output/cargo" RUSTUP_TOOLCHAIN="$rust"
+# Any later Rustup proxy invocation must also fail locally if the toolchain is absent.
+export RUSTUP_DIST_SERVER=file:///dev/null RUSTUP_UPDATE_ROOT=file:///dev/null
 args=(--profiles "$root/port/versions" --work-root "$output/work")
 patcher=("${GAIUS_BOOTSTRAP_JAVA:-java}" "$root/patcher/GaiusPatcher.java")
 
@@ -102,14 +115,19 @@ if [[ $offline == false ]]; then
     python3 -I -B "$root/patcher/recipes/collections-modern-263.py" --fetch --cache "$GAIUS_COLLECTIONS_263_CACHE"
 fi
 if [[ $offline == false ]]; then
-    CARGO_NET_OFFLINE=false rustup toolchain install "$rust" --profile minimal --target wasm32-unknown-unknown --no-self-update
+    cargo_lock_sha=$(jq -er '.wasm.kernel.cargoLockSha256 | select(test("^[0-9a-f]{64}$"))' "$lock")
+    if [[ $(gaius_sha256_file "$root/port/native/Cargo.lock") != "$cargo_lock_sha" ]]; then
+        echo 'Cargo.lock SHA-256 mismatch against toolchain.lock.' >&2
+        exit 1
+    fi
+    bash "$root/patcher/recipes/provision-rust.sh" "$output"
     CARGO_NET_OFFLINE=false cargo fetch --locked --manifest-path "$root/port/native/Cargo.toml" --target wasm32-unknown-unknown
     "${patcher[@]}" tools install "${args[@]}" --json-progress
     if [[ $version == 1.21.11 ]]; then
         # Mojang does not install client mappings in the launcher. Use the official object pin.
         hash=$(jq -er '.official.clientMappingsSha1 | select(test("^[0-9a-f]{40}$"))' "$root/port/versions/$version.json")
-        curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-            --output "$output/mappings.download" "https://piston-data.mojang.com/v1/objects/$hash/client.txt"
+        gaius_mojang_curl "https://piston-data.mojang.com/v1/objects/$hash/client.txt" \
+            --output "$output/mappings.download"
         printf '%s  %s\n' "$hash" "$output/mappings.download" | sha1sum --check --status
         mv -- "$output/mappings.download" "$output/mappings.txt"
     fi

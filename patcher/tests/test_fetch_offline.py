@@ -17,8 +17,10 @@ import unittest
 import zipfile
 from pathlib import Path
 
+from local_metadata_fixture import local_metadata_env
+
 PATCHER = Path(__file__).resolve().parents[1] / "GaiusPatcher.java"
-TERMS = Path(__file__).resolve().parents[1] / "TERMS.md"
+TERMS = b"Test terms for an offline fetch.\n"
 
 
 def sha1(data: bytes) -> str:
@@ -31,7 +33,11 @@ class FetchOfflineTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.game = self.root / "game"
         self.bundle = self.root / "bundle"
-        (self.bundle / "profiles").mkdir(parents=True)
+        self.profiles = self.bundle / "port" / "versions"
+        self.profiles.mkdir(parents=True)
+        self.env = local_metadata_env(self.bundle, self.root / "metadata")
+        self.terms = self.bundle / "patcher" / "TERMS.md"
+        self.terms.write_bytes(TERMS)
 
         jar = self.game / "versions" / "9.9" / "9.9.jar"
         jar.parent.mkdir(parents=True)
@@ -51,9 +57,9 @@ class FetchOfflineTest(unittest.TestCase):
         sound = os.urandom(32)
         other = os.urandom(32)
         objects = {
-            "minecraft/sounds.json": {"hash": sha1(b"{}"), "size": 2},
-            "minecraft/sounds/block/x.ogg": {"hash": sha1(sound), "size": 32},
-            "minecraft/sounds/music/y.ogg": {"hash": sha1(other), "size": 32},
+            "fixture/catalog.json": {"hash": sha1(b"{}"), "size": 2},
+            "fixture/audio/selected/x.ogg": {"hash": sha1(sound), "size": 32},
+            "fixture/audio/unselected/y.ogg": {"hash": sha1(other), "size": 32},
         }
         for data in (b"{}", sound):
             digest = sha1(data)
@@ -89,12 +95,7 @@ class FetchOfflineTest(unittest.TestCase):
                 "assetIndexSha1": sha1(index),
             },
         }
-        (self.bundle / "profiles" / "9.9.json").write_text(json.dumps(profile), encoding="utf-8")
-        (self.bundle / "TERMS.md").write_bytes(TERMS.read_bytes())
-        (self.bundle / "asset-selection.json").write_text(json.dumps({
-            "exact": ["minecraft/sounds.json"],
-            "prefixes": [{"prefix": "minecraft/sounds/block/", "suffix": ".ogg"}],
-        }), encoding="utf-8")
+        (self.profiles / "9.9.json").write_text(json.dumps(profile), encoding="utf-8")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -103,10 +104,10 @@ class FetchOfflineTest(unittest.TestCase):
         return subprocess.run(
             ["java", f"-Djava.io.tmpdir={os.environ.get('TMPDIR', str(self.root))}", str(PATCHER),
              *args, *(["--accept-terms"] if accept else []),
-             "--profiles", str(self.bundle / "profiles"),
+             "--profiles", str(self.profiles),
              "--minecraft-dir", str(self.game),
              "--work-root", str(self.root / "work")],
-            capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=self.env)
 
     def verify(self, *args, ok):
         result = self.patcher("doctor", "9.9", "--verify-files", "--json", *args, accept=False)
@@ -172,7 +173,7 @@ class FetchOfflineTest(unittest.TestCase):
         staged = self.root / "work" / "9.9" / "assets" / "indexes" / "7.json"
         staged.parent.mkdir(parents=True)
         staged.write_bytes(original)
-        tampered = original.replace(b"/music/y.ogg", b"/music/z.ogg")
+        tampered = original.replace(b"/unselected/y.ogg", b"/unselected/z.ogg")
         self.assertEqual(len(original), len(tampered))
         self.assertNotEqual(original, tampered)
         index.write_bytes(tampered)
@@ -238,14 +239,15 @@ class FetchOfflineTest(unittest.TestCase):
 
         accepted = self.patcher("fetch", "9.9", "--offline")
         self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        self.assertIn("Terms of use accepted (terms-accepted.json).", accepted.stdout)
         record = json.loads((self.root / "work" / "terms-accepted.json").read_text(encoding="utf-8"))
-        self.assertEqual(record["termsSha256"], hashlib.sha256(TERMS.read_bytes().replace(b"\r\n", b"\n")).hexdigest())
+        self.assertEqual(record["termsSha256"], hashlib.sha256(TERMS).hexdigest())
         self.assertIn("You accepted", self.patcher("terms", accept=False).stdout)
 
         again = self.patcher("fetch", "9.9", "--offline", accept=False)
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
 
-        (self.bundle / "TERMS.md").write_text(TERMS.read_text(encoding="utf-8") + "\n6. A new term.\n", encoding="utf-8")
+        self.terms.write_bytes(TERMS + b"\nA new test term.\n")
         changed = self.patcher("fetch", "9.9", "--offline", accept=False)
         self.assertNotEqual(changed.returncode, 0)
         self.assertIn("not accepted", changed.stderr)
@@ -288,12 +290,13 @@ class FetchOfflineTest(unittest.TestCase):
         repo = PATCHER.parents[1]
         source = self.root / "source"
         (source / "patcher").mkdir(parents=True)
+        (source / "relay-nodes.json").write_bytes(b"[]\n")
         for rel in ("port/config.json", "port/scripts/version-profile.sh", "port/scripts/remap-client.sh",
                     "port/scripts/run-python.sh", "apps/bridge/browser-full-path-artifact-contract-smoke.mjs"):
             (source / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(repo / rel, source / rel)
         profile = json.loads((repo / "port/versions/26.3.json").read_text(encoding="utf-8"))
-        profile.update(json.loads((self.bundle / "profiles/9.9.json").read_bytes()))
+        profile.update(json.loads((self.profiles / "9.9.json").read_bytes()))
         for key in ("databaseName", "prefix", "opfsDirectory"):
             profile["storage"][key] = profile["storage"][key].replace("26.3", "9.9")
         (source / "port/versions").mkdir()
@@ -304,8 +307,8 @@ class FetchOfflineTest(unittest.TestCase):
         self.compile_input_probe()
         result = subprocess.run(["java", "-cp", str(self.root), "StageClientInputs", str(source), str(output),
                                  "fetch", "9.9", "--accept-terms", "--offline", "--profiles",
-                                 str(self.bundle / "profiles"), "--minecraft-dir", str(self.game),
-                                 "--work-root", str(self.root / "work")], capture_output=True, text=True)
+                                 str(self.profiles), "--minecraft-dir", str(self.game),
+                                 "--work-root", str(self.root / "work")], capture_output=True, text=True, env=self.env)
         log = output / "remap.log"
         self.assertEqual(result.returncode, 0, result.stderr + (log.read_text() if log.exists() else ""))
         staged = output / "tool/port/work/9.9"
@@ -386,7 +389,7 @@ printf '%s\\n' "$GAIUS_VERSION_PROFILE_PATH" "$GAIUS_TEAVM_TARGET" "$GAIUS_OVERL
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
         metadata["downloads"]["client_mappings"] = {"sha1": sha1(mappings), "url": "https://invalid.example/m.txt"}
         metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
-        profile_path = self.bundle / "profiles" / "9.9.json"
+        profile_path = self.profiles / "9.9.json"
         profile = json.loads(profile_path.read_text(encoding="utf-8"))
         profile["clientDistribution"] = "obfuscated-with-mappings"
         profile["official"]["clientMappingsSha1"] = sha1(mappings)
@@ -409,7 +412,7 @@ printf '%s\\n' "$GAIUS_VERSION_PROFILE_PATH" "$GAIUS_TEAVM_TARGET" "$GAIUS_OVERL
         result = subprocess.run(
             ["java", f"-Djava.io.tmpdir={os.environ.get('TMPDIR', str(self.root))}", str(PATCHER),
              "build", "missing", "--json-progress", "--accept-terms",
-             "--profiles", str(self.bundle / "profiles"), "--minecraft-dir", str(self.game),
+             "--profiles", str(self.profiles), "--minecraft-dir", str(self.game),
              "--work-root", str(self.root / "work"), "--out", str(self.root / "build")],
             capture_output=True, text=True, stdin=subprocess.DEVNULL)
         self.assertNotEqual(result.returncode, 0)
@@ -423,7 +426,7 @@ printf '%s\\n' "$GAIUS_VERSION_PROFILE_PATH" "$GAIUS_TEAVM_TARGET" "$GAIUS_OVERL
 
         malformed = subprocess.run(
             ["java", f"-Djava.io.tmpdir={os.environ.get('TMPDIR', str(self.root))}", str(PATCHER),
-             "build", "9.9", "--json-progress", "--profiles", str(self.bundle / "profiles"), "--out"],
+             "build", "9.9", "--json-progress", "--profiles", str(self.profiles), "--out"],
             capture_output=True, text=True, stdin=subprocess.DEVNULL)
         self.assertNotEqual(malformed.returncode, 0)
         self.assertEqual(malformed.stderr, "")
@@ -456,14 +459,20 @@ printf '%s\\n' "$GAIUS_VERSION_PROFILE_PATH" "$GAIUS_TEAVM_TARGET" "$GAIUS_OVERL
         work_root = self.root / "shader-work"
         output = self.root / "shader-build"
         archive = json.loads((PATCHER.parent / "toolchain.lock").read_text())["wasm"]["shader"]["prebuiltArchive"]
-        environment = os.environ.copy()
+        source = self.root / "shader-source"
+        for relative in ("patcher/toolchain.lock", "port/versions/26.3.json",
+                         "apps/bridge/browser-full-path-artifact-contract-smoke.mjs"):
+            target = source / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(repository / relative, target)
+        environment = local_metadata_env(source, self.root / "shader-metadata", versions=("26.3",))
         environment.pop("GAIUS_SHADER_TOOLCHAIN_PREBUILT", None)
         for mode in ([], ["--offline"]):
             with self.subTest(mode=mode):
                 result = subprocess.run(
                     ["java", f"-Djava.io.tmpdir={os.environ.get('TMPDIR', str(self.root))}", str(PATCHER),
                      "build", "26.3", "--json-progress", "--accept-terms",
-                     "--profiles", str(repository / "port" / "versions"),
+                     "--profiles", str(source / "port" / "versions"),
                      "--minecraft-dir", str(self.root / "missing-launcher"),
                      "--work-root", str(work_root), "--out", str(output), *mode],
                     capture_output=True, text=True, stdin=subprocess.DEVNULL, env=environment)
@@ -472,8 +481,8 @@ printf '%s\\n' "$GAIUS_VERSION_PROFILE_PATH" "$GAIUS_TEAVM_TARGET" "$GAIUS_OVERL
                 records = [json.loads(line) for line in result.stdout.splitlines()]
                 self.assertEqual(len(records), 1)
                 self.assertEqual(records[0]["phase"], "error")
-                for text in ("prebuilt shader toolchain", "The Gaius release process prepares this package.",
-                             "This tool cannot download it.", archive["sha256"],
+                for text in ("prebuilt shader toolchain", "tools install --only shader-toolchain --json-progress",
+                             archive["sha256"],
                              str(work_root / "tools" / archive["file"]), "--toolchain-dir <dir>",
                              "--shader-toolchain <dir>"):
                     self.assertIn(text, records[0]["error"])

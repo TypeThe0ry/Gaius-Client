@@ -183,35 +183,63 @@ build_modules() {
   python_for_cmake="${EMSDK_PYTHON:-$(command -v python3 || command -v python)}"
 
   # ---- sources -------------------------------------------------------------------
-  # fetch_source DIR URL COMMIT: a shallow checkout of exactly COMMIT (verified
-  # through git, so the tree is content-addressed by the pinned commit id).
-  fetch_source() {
-    local dir="$1" url="$2" commit="$3"
+  local lock="$root/patcher/toolchain.lock" archives="$work/source-archives"
+  # shellcheck source=version-profile.sh
+  source "$root/port/scripts/version-profile.sh"
+  if [[ "$(gaius_sha256_file "$toolchain_dir/pins.env")" != "$(jq -er '.wasm.shader.pinsSha256' "$lock")" ]]; then
+    echo "Shader pins.env SHA-256 mismatch against toolchain.lock" >&2
+    exit 1
+  fi
+  fetch_source() (
+    local dir="$1" key="$2" repository="$3" commit="$4"
+    local pin url bytes sha archive stage input
     if [[ -d "$dir/.git" ]] && [[ "$(git -C "$dir" rev-parse HEAD 2>/dev/null)" == "$commit" ]] \
         && git -C "$dir" diff --quiet HEAD 2>/dev/null; then
       return 0
     fi
-    if [[ "${GAIUS_BUILD_OFFLINE:-false}" == "true" ]]; then
+    pin=$(jq -ec --arg key "$key" '.wasm.shader.sourceArchives[$key]' "$lock")
+    url=$(jq -er '.url' <<<"$pin")
+    bytes=$(jq -er '.bytes | select(type == "number" and . > 0 and floor == .)' <<<"$pin")
+    sha=$(jq -er '.sha256 | select(test("^[0-9a-f]{64}$"))' <<<"$pin")
+    repository=${repository#https://github.com/}
+    if [[ ! $repository =~ ^[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+\.git$ || ! $commit =~ ^[0-9a-f]{40}$ || \
+        "$url" != "https://codeload.github.com/${repository%.git}/tar.gz/$commit" ]]; then
+      echo "Shader source URL does not match the pinned repository and commit: $key" >&2
+      return 1
+    fi
+    archive="$archives/$key-$commit.tar.gz"
+    if [[ ! -f "$archive" && ( "${GAIUS_BUILD_OFFLINE:-false}" == "true" || "${GAIUS_SHADER_SOURCE_ONLINE:-false}" != "true" ) ]]; then
       echo "build-wasm-shader-toolchain: missing offline source $dir at $commit" >&2
-      echo "Provide a verified prebuilt toolchain or populate the pinned source cache first." >&2
-      exit 1
+      echo "Use verified prebuilts or cached sources. Set GAIUS_SHADER_SOURCE_ONLINE=true to fetch locked source archives." >&2
+      return 1
     fi
-    echo "Fetching $url@$commit"
-    rm -rf "$dir"
-    mkdir -p "$dir"
-    git -C "$dir" init -q
-    git -C "$dir" -c core.longpaths=true fetch -q --depth 1 "$url" "$commit"
-    git -C "$dir" -c core.longpaths=true -c advice.detachedHead=false checkout -q FETCH_HEAD
-    if [[ "$(git -C "$dir" rev-parse HEAD)" != "$commit" ]]; then
-      echo "build-wasm-shader-toolchain: $dir is not at $commit" >&2
-      exit 1
+    mkdir -p -- "$archives" "$(dirname -- "$dir")"
+    stage=$(mktemp -d "$work/.source.XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    input=$archive
+    if [[ ! -f "$archive" ]]; then
+      echo "Fetching $url"
+      input="$stage/source.tar.gz"
+      curl --disable --fail --silent --show-error --location --max-redirs 0 --proto '=https' \
+        --connect-timeout 15 --speed-limit 1024 --speed-time 45 --retry 2 --max-filesize "$bytes" \
+        --output "$input" -- "$url"
     fi
-  }
-  fetch_source "$src/shaderc" "$GAIUS_ST_SHADERC_URL" "$GAIUS_ST_SHADERC_COMMIT"
-  fetch_source "$src/shaderc/third_party/glslang" "$GAIUS_ST_GLSLANG_URL" "$GAIUS_ST_GLSLANG_COMMIT"
-  fetch_source "$src/shaderc/third_party/spirv-tools" "$GAIUS_ST_SPIRV_TOOLS_URL" "$GAIUS_ST_SPIRV_TOOLS_COMMIT"
-  fetch_source "$src/shaderc/third_party/spirv-headers" "$GAIUS_ST_SPIRV_HEADERS_URL" "$GAIUS_ST_SPIRV_HEADERS_COMMIT"
-  fetch_source "$src/SPIRV-Cross" "$GAIUS_ST_SPIRV_CROSS_URL" "$GAIUS_ST_SPIRV_CROSS_COMMIT"
+    if [[ "$(wc -c < "$input" | tr -d '[:space:]')" != "$bytes" || "$(gaius_sha256_file "$input")" != "$sha" ]]; then
+      echo "Shader source size or SHA-256 mismatch: $key" >&2
+      return 1
+    fi
+    mkdir -- "$stage/tree"
+    tar -xzf "$input" --strip-components=1 --no-same-owner -C "$stage/tree"
+    [[ -f "$stage/tree/CMakeLists.txt" ]] || { echo "Unexpected shader source archive layout: $key" >&2; return 1; }
+    if [[ "$input" != "$archive" ]]; then mv -- "$input" "$archive"; fi
+    rm -rf -- "$dir"
+    mv -- "$stage/tree" "$dir"
+  )
+  fetch_source "$src/shaderc" SHADERC "$GAIUS_ST_SHADERC_URL" "$GAIUS_ST_SHADERC_COMMIT"
+  fetch_source "$src/shaderc/third_party/glslang" GLSLANG "$GAIUS_ST_GLSLANG_URL" "$GAIUS_ST_GLSLANG_COMMIT"
+  fetch_source "$src/shaderc/third_party/spirv-tools" SPIRV_TOOLS "$GAIUS_ST_SPIRV_TOOLS_URL" "$GAIUS_ST_SPIRV_TOOLS_COMMIT"
+  fetch_source "$src/shaderc/third_party/spirv-headers" SPIRV_HEADERS "$GAIUS_ST_SPIRV_HEADERS_URL" "$GAIUS_ST_SPIRV_HEADERS_COMMIT"
+  fetch_source "$src/SPIRV-Cross" SPIRV_CROSS "$GAIUS_ST_SPIRV_CROSS_URL" "$GAIUS_ST_SPIRV_CROSS_COMMIT"
 
   join_exports() {
     local list="" name

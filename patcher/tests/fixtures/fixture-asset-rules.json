@@ -1,0 +1,4 @@
+{
+  "exact": ["fixture/catalog.json"],
+  "prefixes": [{"prefix": "fixture/audio/selected/", "suffix": ".ogg"}]
+}

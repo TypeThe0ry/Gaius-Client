@@ -176,10 +176,14 @@ if (!draftMode && await exists(localClientVersionPath)) {
 let checkedRemoteMetadata = false;
 let actualAssetIndexSha1 = null;
 if (remoteManifest) {
-    const entry = remoteManifest.versions?.find((candidate) => candidate.id === profile.id);
-    if (!entry) fail(`official version manifest does not contain ${profile.id}`);
+    const entries = remoteManifest.versions?.filter((candidate) => candidate.id === profile.id);
+    if (entries?.length !== 1) fail(`official version manifest must contain exactly one entry for ${profile.id}`);
+    const [entry] = entries;
     if (entry.type !== profile.releaseType) {
         fail(`official manifest type ${entry.type} does not match ${profile.releaseType}`);
+    }
+    if (typeof entry.sha1 !== "string" || !/^[0-9a-f]{40}$/u.test(entry.sha1)) {
+        fail(`official manifest SHA-1 for ${profile.id} is missing or invalid`);
     }
     const metadataUrl = new URL(entry.url);
     if (metadataUrl.origin !== "https://piston-meta.mojang.com" || metadataUrl.username || metadataUrl.password) {
@@ -189,7 +193,10 @@ if (remoteManifest) {
     if (!metadataResponse.ok) {
         fail(`official ${profile.id} metadata returned HTTP ${metadataResponse.status}`);
     }
-    const remoteMetadata = await metadataResponse.json();
+    const bytes = Buffer.from(await metadataResponse.arrayBuffer());
+    const actualSha1 = createHash("sha1").update(bytes).digest("hex");
+    equal(actualSha1, entry.sha1, `official ${profile.id} version metadata SHA-1`);
+    const remoteMetadata = JSON.parse(new TextDecoder().decode(bytes));
     validateOfficialMetadata(remoteMetadata, profile, "official version metadata");
     actualAssetIndexSha1 = remoteMetadata.assetIndex?.sha1;
     checkedRemoteMetadata = true;

@@ -143,9 +143,18 @@ dependencies in a new output directory, then starts the strict local build.
 Use JDK 21 to bootstrap the pinned JDK 25 when building 26.2 or 26.3. Both the tool cache and build outputs are local to this invocation.
 
 ```sh
-bash patcher/selfbuild.sh 26.3 --minecraft-dir "$HOME/.minecraft" \
+GAIUS_RUST_ONLINE=true GAIUS_SHADER_SOURCE_ONLINE=true \
+    bash patcher/selfbuild.sh 26.3 --minecraft-dir "$HOME/.minecraft" \
     --out "$HOME/gaius-26.3-build" --accept-terms
 ```
+
+`--provision` explicitly permits Rust downloads for a separate provisioning run.
+For a combined provisioning and build run, set `GAIUS_RUST_ONLINE=true`.
+Rustup installs from a temporary local mirror containing only the manifest and
+four components verified against `toolchain.lock`. The provisioning script
+also verifies `Cargo.lock` before fetching locked dependencies. Use
+`--offline` with an already provisioned output to
+skip the download stage. `GAIUS_BUILD_OFFLINE=true` requires `--offline`.
 
 The online stage retrieves the official relay registry at the URL pinned in
 `patcher/toolchain.lock` and checks its SHA-256. A digest mismatch stops the
@@ -153,6 +162,18 @@ build. Use `--relay-nodes FILE` to supply your own registry unchanged, or
 `--no-relay-nodes` to build without built-in relays. A network failure also
 selects the empty registry with a warning. The offline stage rechecks the local
 input; `relay-input.json` in the output directory records its source and digest.
+
+For 1.21.11, provisioning downloads client mappings over HTTPS from an allowed
+official Mojang host, rejects redirects, and checks the pinned SHA-1 before
+using the file.
+
+`port/scripts/build-teavm.sh` uses the locally provisioned Maven toolchain and
+repository in offline mode, including for its fixture build. Maven's remote
+resolver cannot enforce the artifact URLs and hashes in `toolchain.lock`.
+Populate the repository first with Patcher `tools install`. Shader builds use
+verified prebuilts or cached sources. Set `GAIUS_SHADER_SOURCE_ONLINE=true`
+when provisioning 26.3 or fetching missing source archives. Each archive is
+verified against its locked size and SHA-256 before extraction.
 
 You need Java 25 (Java 21 is enough for 1.21.11). Install and start each
 version you want (1.21.11, 26.2 or 26.3) once in the official launcher, so

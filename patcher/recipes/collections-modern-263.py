@@ -5,39 +5,29 @@ import hashlib
 from pathlib import Path
 import sys
 import tempfile
-from urllib.request import Request, urlopen
 
-
-BLOBS = 'https://api.github.com/repos/TypeThe0ry/Gaius-Client/git/blobs/'
-PACKAGE = Path('org/teavm/classlib/java/util')
-# The support class tests THashMap.TreeEntry, present only in the Gaius map override.
-# Pin both original source files, including notices and javac line numbering.
-SOURCES = {
-    'TCollectionsModernSupport.java': ('4fc7745862ee06272eaab698e66d35c6a1955be0', 11044,
-                                       '3becb7a232ef590214cbde8d5f072b6489526b603d0e1b17e405d09e1094d378'),
-    'THashMap.java': ('69f0009b47f1bea8f788d97c1a0c4ae386807451', 65334,
-                      'ca9936bdcb2a1f602cfb8e1886045852abd033f63c6c1faf3e21357b8b8bf45a'),
-}
+# The recipe is also invoked with Python's isolated mode (-I).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from locked_source import read_source, source_pins
 
 
 def stage_sources(cache, out=None):
     pending = {}
-    for name, (blob, size, digest) in SOURCES.items():
+    for pin in source_pins('collections263'):
+        path, size, digest = pin['path'], pin['bytes'], pin['sha256']
+        name = Path(path).name
         cached = cache / digest
         if cached.is_file():
             with cached.open('rb') as stream:
                 data = stream.read(size + 1)
         elif out is None:
-            request = Request(BLOBS + blob, headers={'Accept': 'application/vnd.github.raw+json',
-                                                     'User-Agent': 'Gaius-collections-recipe'})
-            with urlopen(request, timeout=30) as stream:
-                data = stream.read(size + 1)
+            data = read_source(pin, 'Gaius-collections-recipe')
         else:
             raise ValueError(f'missing cached {name}; provision with --fetch')
         if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f'source size or SHA-256 mismatch: {name}')
         if out is not None:
-            pending[out / PACKAGE / name] = data
+            pending[out / path] = data
         elif not cached.is_file():
             pending[cached] = data
 

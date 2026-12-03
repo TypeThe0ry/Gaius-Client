@@ -97,8 +97,9 @@ class ToolsCommandTests(unittest.TestCase):
                 self.assertIn(key, row)
         repos = [row for row in rows if row["id"] == "maven-repository"]
         self.assertEqual([row["requiredFor"] for row in repos], [[profile] for profile in PROFILES])
+        pins = json.loads(PATCHER.with_name("toolchain.lock").read_bytes())["mavenRepository"]["artifacts"]
         for row in repos:
-            self.assertEqual((row["state"], row["checkedFiles"], row["totalFiles"]), ("missing", 0, 363))
+            self.assertEqual((row["state"], row["checkedFiles"], row["totalFiles"]), ("missing", 0, len(pins)))
         sdk = next(row for row in rows if row["id"] == "emscripten-sdk")
         self.assertEqual(sdk["state"], "informational")
         self.assertEqual(sdk["sdkPlatforms"], ["linux-x64", "windows-x64"])

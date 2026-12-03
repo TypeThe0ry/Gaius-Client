@@ -2,6 +2,13 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
+# Provision the locked repository separately. Maven cannot enforce our artifact hashes.
+if [[ "${GAIUS_MAVEN_ONLINE:-false}" == "true" && "${GAIUS_BUILD_OFFLINE:-false}" != "true" \
+    && "${GAIUS_MAVEN_OFFLINE:-false}" != "true" ]]; then
+  echo 'TeaVM Maven resolution is offline-only. Provision the toolchain.lock Maven repository first.' >&2
+  exit 2
+fi
+export GAIUS_MAVEN_OFFLINE=true
 node "$root/port/scripts/jsbody-wrapper-collision-smoke.mjs"
 source "$root/port/scripts/version-profile.sh"
 source "$root/port/scripts/teavm-publication-gate.sh"
@@ -450,16 +457,12 @@ if [[ ! "$teavm_max_heap" =~ ^[1-9][0-9]*[gm]$ ]]; then
   echo "Invalid GAIUS_TEAVM_MAX_HEAP: $teavm_max_heap (expected e.g. 14g)" >&2
   exit 2
 fi
-maven_offline_args=()
-if [[ "${GAIUS_MAVEN_OFFLINE:-false}" == "true" ]]; then
-  maven_offline_args=(--offline)
-fi
 gaius_apply_teavm_heap "-Xms2g -XX:+UseG1GC -XX:MaxGCPauseMillis=500"
 MAVEN_OPTS="$MAVEN_OPTS" \
   "$root/port/mvnw" \
   --batch-mode \
   --errors \
-  "${maven_offline_args[@]}" \
+  --offline \
   "-Dmaven.repo.local=$maven_repository_for_java" \
   --file "$pom" \
   package >"$log" 2>&1

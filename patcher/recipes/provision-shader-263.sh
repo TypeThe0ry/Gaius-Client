@@ -46,7 +46,7 @@ jobs=$(nproc)
 if ((jobs > 16)); then jobs=16; fi
 # New source/build trees and compiler cache for every run, independent of the caller's SDK.
 env -i PATH="$tools/node/bin:$PATH" LC_ALL=C TMPDIR="$scratch/tmp" EM_CACHE="$scratch/cache" \
-    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=https \
+    GAIUS_BUILD_OFFLINE="${GAIUS_BUILD_OFFLINE:-false}" GAIUS_SHADER_SOURCE_ONLINE="${GAIUS_SHADER_SOURCE_ONLINE:-false}" \
     https_proxy="${https_proxy:-${HTTPS_PROXY:-}}" no_proxy="${no_proxy:-${NO_PROXY:-}}" \
     bash "$root/port/scripts/build-wasm-shader-toolchain.sh" --jsdefault-26.3 "$scratch/loader.zip" \
     --emsdk "$scratch/sdk" --work "$scratch/work" --out "$tools/shader-jsdefault-26.3" --jobs "$jobs"
