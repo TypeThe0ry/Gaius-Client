@@ -5,7 +5,7 @@
   "gaius.server.protocol": "Протокол подключения",
   "gaius.server.protocol.relay": "Ретранслятор (по умолчанию)",
   "gaius.server.protocol.plugin": "Плагин",
-  "gaius.server.protocol.eagler": "Eagler",
+  "gaius.server.protocol.websocket": "WebSocket",
   "gaius.server.protocol.wsproxy": "Прокси WebSocket",
   "gaius.server.protocol.websocket_hint": "Адрес WebSocket (ws:// или wss://)",
   "gaius.about.disclaimer": "Gaius не является официальным продуктом Minecraft. Он не одобрен Mojang или Microsoft и не связан с ними. Вы должны владеть законно приобретённой копией Minecraft: Java Edition.",

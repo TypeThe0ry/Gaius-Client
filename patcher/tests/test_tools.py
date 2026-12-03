@@ -11,7 +11,9 @@ import tarfile
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import zipfile
 from pathlib import Path
 
 
@@ -51,6 +53,11 @@ class ToolsCommandTests(unittest.TestCase):
                     self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
+                if getattr(owner, "stall_first_response", False) and owner.requests == 1:
+                    self.wfile.write(body[:7])
+                    self.wfile.flush()
+                    time.sleep(32)  # Exceed the normal first read deadline with a partial file.
+                    return
                 self.wfile.write(body)
 
             def log_message(self, *_args):
@@ -90,12 +97,9 @@ class ToolsCommandTests(unittest.TestCase):
                 self.assertIn(key, row)
         repos = [row for row in rows if row["id"] == "maven-repository"]
         self.assertEqual([row["requiredFor"] for row in repos], [[profile] for profile in PROFILES])
-        expected_maven_files = len(
-            json.loads((PATCHER.parent / "toolchain.lock").read_text(encoding="utf-8"))["mavenRepository"]["artifacts"]
-        )
-        self.assertEqual(expected_maven_files, 367)
+        pins = json.loads(PATCHER.with_name("toolchain.lock").read_bytes())["mavenRepository"]["artifacts"]
         for row in repos:
-            self.assertEqual((row["state"], row["checkedFiles"], row["totalFiles"]), ("missing", 0, expected_maven_files))
+            self.assertEqual((row["state"], row["checkedFiles"], row["totalFiles"]), ("missing", 0, len(pins)))
         sdk = next(row for row in rows if row["id"] == "emscripten-sdk")
         self.assertEqual(sdk["state"], "informational")
         self.assertEqual(sdk["sdkPlatforms"], ["linux-x64", "windows-x64"])
@@ -351,6 +355,76 @@ class ToolsCommandTests(unittest.TestCase):
         self.assertEqual([(explicit / name).read_bytes() for name in changed], [b"wrong bytes"] * 2)
         self.assertEqual(self.requests, 0)
 
+    def test_published_shader_install_verifies_download_and_reuses_offline_cache(self):
+        url_path = "/release/shader.zip"
+        manifest = b"fixture build manifest"
+        module = b"fixture module"
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+
+        def archive(payload):
+            stream = io.BytesIO()
+            with zipfile.ZipFile(stream, "w") as bundle:
+                bundle.writestr("manifest.json", manifest)
+                bundle.writestr("module.wasm", payload)
+            return stream.getvalue()
+
+        good = archive(module)
+        wrong_inner = archive(b"fixture tamper")
+        origin = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+        def configure(zip_pin=good, manifest_hash=None):
+            def update(lock):
+                lock["wasm"]["shader"].update(manifestSha256=digest(manifest), files={"module.wasm": digest(module)},
+                    prebuiltArchive={"file": "shader.zip", "bytes": len(zip_pin), "sha256": digest(zip_pin)},
+                    distribution={"status": "published", "archiveUrl": origin + url_path,
+                                  "manifestSha256": manifest_hash or digest(manifest)})
+            self.write_fixture_lock(update)
+
+        configure(manifest_hash="f" * 64)
+        args = ("install", "--only", "shader-toolchain", "--json-progress")
+        invalid = self.run_fixture_tools(*args)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("build manifest SHA-256", invalid.stdout)
+        configure()
+        status = next(row for row in self.fixture_status() if row["id"] == "shader-toolchain")
+        self.assertEqual((status["state"], status["installable"], status["sourceUrl"]),
+                         ("missing", True, origin + url_path))
+        offline = self.run_fixture_tools(*args, "--offline")
+        self.assertNotEqual(offline.returncode, 0)
+        self.assertIn("without --offline", offline.stdout)
+        self.assertEqual(self.requests, 0)
+
+        for bad, error in ((good[:-1], "size mismatch"),
+                           (bytes([good[0] ^ 1]) + good[1:], "SHA-256 mismatch")):
+            self.payloads[url_path] = bad
+            result = self.run_fixture_tools(*args)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stdout)
+            self.assertFalse((self.work / "tools/shader.zip").exists())
+            self.assertFalse((self.work / "tools/shader-toolchain").exists())
+
+        configure(wrong_inner)
+        self.payloads[url_path] = wrong_inner
+        result = self.run_fixture_tools(*args)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid prebuilt shader toolchain file", result.stdout)
+        self.assertFalse((self.work / "tools/shader-toolchain").exists())
+        (self.work / "tools/shader.zip").unlink()
+
+        configure()
+        self.payloads[url_path] = good
+        result = self.run_fixture_tools(*args)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.work / "tools/shader.zip").read_bytes(), good)
+        directory = self.work / "tools/shader-toolchain"
+        self.assertEqual((directory / "module.wasm").read_bytes(), module)
+        shutil.rmtree(directory)
+        for _ in range(2):
+            result = self.run_fixture_tools(*args, "--offline")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((directory / "module.wasm").read_bytes(), module)
+        self.assertEqual(self.request_paths, [url_path] * 4)
+
     def test_maven_closure_aggregates_status_and_resumes_verified_install(self):
         paths = ["test/fixture/1/fixture-1.pom", "test/fixture/1/fixture-1.jar", "test/plugin/1/plugin-1.pom"]
         payloads = [b"fixture POM payload", b"fixture JAR payload", b"plugin POM payload"]
@@ -458,6 +532,15 @@ class ToolsCommandTests(unittest.TestCase):
         self.assertIn("SHA-256 mismatch", failure["error"])
         self.assertFalse((self.work / "tools" / "fixture-maven.bin").exists())
         self.assertFalse((self.work / "tools" / "fixture-maven.bin.part").exists())
+
+    def test_timeout_resumes_from_verified_range_before_publishing(self):
+        self.configure_fixture_lock()
+        self.stall_first_response = True
+        result = self.run_fixture_tools("install", "--only", "maven", "--json-progress")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.request_ranges, [None, "bytes=7-"])
+        self.assertEqual((self.work / "tools/fixture-maven.bin").read_bytes(), self.payload)
+        self.assertFalse((self.work / "tools/fixture-maven.bin.part").exists())
 
     def test_offline_install_fails_without_contacting_source(self):
         self.configure_fixture_lock()

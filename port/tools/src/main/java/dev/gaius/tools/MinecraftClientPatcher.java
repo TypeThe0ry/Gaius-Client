@@ -83,7 +83,7 @@ public final class MinecraftClientPatcher {
                 "net/minecraft/client/multiplayer/resolver/ResolvedServerAddress$1.class")));
         PatchRegistry.run("MinecraftClientPatcher.patchConnectionBrowserWebSocket", "REQUIRED js wasmgc", () -> NetworkPatches.patchConnectionBrowserWebSocket(args[0], root.resolve(
                 "net/minecraft/network/Connection.class")));
-        PatchRegistry.run("MinecraftClientPatcher.patchEaglerConnectionInitializer", "FEATURE js wasmgc", () -> NetworkPatches.patchEaglerConnectionInitializer(args[0], root.resolve(
+        PatchRegistry.run("MinecraftClientPatcher.patchWebSocketConnectionInitializer", "FEATURE js wasmgc", () -> NetworkPatches.patchWebSocketConnectionInitializer(args[0], root.resolve(
                 "net/minecraft/network/Connection$1.class"), root.resolve(
                 "net/minecraft/client/multiplayer/ServerStatusPinger.class")));
         PatchRegistry.run("MinecraftClientPatcher.patchConnectionExceptionDiagnostics", "REQUIRED js wasmgc", () -> NetworkPatches.patchConnectionExceptionDiagnostics(root.resolve(
@@ -104,9 +104,9 @@ public final class MinecraftClientPatcher {
         PatchRegistry.run("MinecraftClientPatcher.patchConnectionTransportMetadata", "FEATURE js wasmgc", () -> NetworkPatches.patchConnectionTransportMetadata(args[0],
                 root.resolve("net/minecraft/network/Connection.class"),
                 root.resolve("net/minecraft/client/gui/screens/ConnectScreen$1.class")));
-        PatchRegistry.run("MinecraftClientPatcher.patchEaglerServerProtocolUi", "FEATURE js wasmgc", () -> UiPatches.patchEaglerServerProtocolUi(args[0], root.resolve(
+        PatchRegistry.run("MinecraftClientPatcher.patchServerProtocolUi", "FEATURE js wasmgc", () -> UiPatches.patchServerProtocolUi(args[0], root.resolve(
                 "net/minecraft/client/gui/screens/ManageServerScreen.class")));
-        PatchRegistry.run("MinecraftClientPatcher.patchEaglerConnectionStatusUi", "FEATURE js wasmgc", () -> UiPatches.patchEaglerConnectionStatusUi(args[0], root.resolve(
+        PatchRegistry.run("MinecraftClientPatcher.patchConnectionStatusUi", "FEATURE js wasmgc", () -> UiPatches.patchConnectionStatusUi(args[0], root.resolve(
                 "net/minecraft/client/gui/screens/ConnectScreen.class")));
         PatchRegistry.run("MinecraftClientPatcher.patchPacketProcessorBrowserSlice", "REQUIRED js wasmgc", () -> NetworkPatches.patchPacketProcessorBrowserSlice(args[0], root.resolve(
                 "net/minecraft/network/PacketProcessor.class")));
@@ -481,7 +481,8 @@ public final class MinecraftClientPatcher {
             PatchRegistry.run("MinecraftClientPatcher.patchLevelRendererBrowserBlockBreakProgress", "REQUIRED js wasmgc", () -> RenderPatches.patchLevelRendererBrowserBlockBreakProgress(args[0], root.resolve(
                     "net/minecraft/client/renderer/LevelRenderer.class"), true));
             PatchRegistry.run("MinecraftClientPatcher.patchSectionOcclusionGraphBrowserMovementRefresh", "REQUIRED js wasmgc >=26.2", () -> RenderPatches.patchSectionOcclusionGraphBrowserMovementRefresh(args[0], root.resolve(
-                    "net/minecraft/client/renderer/SectionOcclusionGraph.class")));
+                    "net/minecraft/client/renderer/SectionOcclusionGraph.class"),
+                    minecraftVersion.equals("26.3")));
         } else {
             PatchRegistry.run("MinecraftClientPatcher.patchLevelRendererBrowserBlockBreakProgress", "REQUIRED js wasmgc", () -> RenderPatches.patchLevelRendererBrowserBlockBreakProgress(args[0], root.resolve(
                     "net/minecraft/client/renderer/LevelRenderer.class"), false));

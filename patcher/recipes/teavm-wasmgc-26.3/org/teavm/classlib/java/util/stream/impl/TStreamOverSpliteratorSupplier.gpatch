@@ -1,0 +1,36 @@
+gaius-source-patch 2
+base c6bd49426936c544d35b3c7d8d8c73341791e7c237fff282aefd2520bee24449
+result 51150e438a0711cf25a8ed12238cd9a7fcde3060cdaceabe3a9e420dc08ba19a
+@@ 1 1
++ *  Copyright Alexey Andreev and TeaVM contributors.
+@@ 14 0
+=2 1
++ *  Modified for Gaius: Used only exact, int-bounded supplied spliterator sizes.
+@@ 15 0
+=16 1
+@@ 22 0
++/**
++ * TeaVM 0.15's stream over a supplied spliterator, with the size estimate of
++ * TStreamOverSpliterator: exact only for a SIZED spliterator whose size fits in an int, -1
++ * otherwise, so toArray() never fills an array that is too small.
+=14 1
+@@ 51 0
+=39 1
+=66 1
+=42 1
++        if (!spliterator.hasCharacteristics(Spliterator.SIZED)) {
++            return -1;
+=36 1
++        long size = spliterator.estimateSize();
++        return size >= 0 && size <= Integer.MAX_VALUE ? (int) size : -1;
+=30 1
+=16 1
+=39 1
+=72 1
+=42 1
++        return spliterator.hasCharacteristics(Spliterator.SIZED) ? spliterator.estimateSize() : super.count();
+=30 1
+=16 1
+@@ 64 6
+=76 1
+@@ 71 7

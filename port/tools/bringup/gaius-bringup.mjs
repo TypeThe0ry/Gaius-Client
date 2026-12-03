@@ -6,7 +6,7 @@ import {homedir} from "node:os";
 import {delimiter, dirname, join, relative, resolve, sep} from "node:path";
 import {fileURLToPath, pathToFileURL} from "node:url";
 import {chainFor, diffManifests} from "../patchkit/patchkit.mjs";
-import {computeLock, diffLocks, loadManifest, serialize, sha256} from "../kernelmirror/kernelmirror.mjs";
+import {computeLock, diffLocks, loadManifest, metadataPath, serialize, sha256} from "../kernelmirror/kernelmirror.mjs";
 import {resolveSources} from "../sourcesets/sourcesets.mjs";
 import {apiDiffReport} from "./api-diff.mjs";
 
@@ -525,7 +525,7 @@ export function run(options) {
             }
         });
         stage("kernelmirror", () => {
-            const manifest = loadManifest(join(options.root, "port/native/kernel-mirror.toml"));
+            const manifest = loadManifest(metadataPath(options.root, "port/native/kernel-mirror.toml"));
             const baselineText = readFileSync(join(baseline, "kernel-mirror.lock"), "utf8");
             if (sha256(baselineText) !== previous.kernelMirror.lockSha256) throw new Error("Predecessor kernel lock is not hash-bound to its profile");
             const inherited = {...manifest, methods: manifest.methods.filter((method) => method.profiles.includes(previous.id)

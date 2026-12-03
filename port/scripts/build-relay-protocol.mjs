@@ -1,3 +1,4 @@
+import {createHash} from "node:crypto";
 import {readFileSync, writeFileSync, mkdirSync} from "node:fs";
 import {join, resolve} from "node:path";
 import {fileURLToPath, pathToFileURL} from "node:url";
@@ -8,8 +9,16 @@ const repository = fileURLToPath(new URL("../../", import.meta.url));
 
 export function buildRelayProtocolDeclaration(root, profileId) {
     const [profile] = loadVersionProfiles(root, profileId);
-    const table = JSON.parse(readFileSync(join(root, "apps", "bridge", "protocols",
-        profile.protocolVersion + ".json"), "utf8"));
+    const logical = `apps/bridge/protocols/${profile.protocolVersion}.json`;
+    const metadata = process.env.GAIUS_LOCAL_METADATA_DIR;
+    const data = readFileSync(join(metadata || root, logical));
+    if (metadata) {
+        const lock = JSON.parse(readFileSync(join(root, "patcher/local-metadata.lock"), "utf8"));
+        if (createHash("sha256").update(data).digest("hex") !== lock[logical]) {
+            throw new Error(`Relay protocol SHA-256 mismatch: ${logical}`);
+        }
+    }
+    const table = JSON.parse(data);
     const sourceHash = table.source?.kind === "vanilla-client-reports"
         ? table.source.expectedServerSha1 : table.source?.serverSha1;
     if (table.protocolVersion !== profile.protocolVersion || table.name !== profile.id ||

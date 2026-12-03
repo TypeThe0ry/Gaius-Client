@@ -1,0 +1,10 @@
+gaius-source-patch 2
+base 8abd2581c6d64df0a951769bc842ac03a758d789820bf356db27615c8dd2767e
+result 6136d20be19a0a152fc29d404997f9c5b45bada6e50e4e40f4d22f51be200f3a
+@@ 366 8
++     * {@code System.nanoTime()} of the WebAssembly GC build is routed through
++     * {@code HostClock.nanoTime()}. In the client realm this uses the timestamp refreshed at
++     * each animation-frame boundary; a Worker without frame boundaries keeps a live clock.
++     * Callers that require time to advance while one activation is running must use the
++     * explicit exact-clock API. The old TeaVM body is checked before replacement; the
++     * JavaScript build keeps TeaVM's own.

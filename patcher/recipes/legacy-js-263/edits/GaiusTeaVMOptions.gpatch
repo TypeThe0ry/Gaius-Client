@@ -1,0 +1,19 @@
+gaius-source-patch 2
+base 19b72b44c6cab1278b004d701712b53506cd868f2c6763424969c17a9f37a871
+result 0fe99ee2015e2469368848734b4d418dcf0039e6a8b3ac3ab24f5641e7b3a050
+@@ 1072 1
++                        "isDynamicInitializer", invoke(method, "getOwnerName")))
++                && hasClinitGuardSupport(generator, function.getClass().getClassLoader())) {
+@@ 1077 0
+=168 1
+=1 1
++    private static boolean hasClinitGuardSupport(Object generator, ClassLoader loader) {
+=932 1
++        return hasClinitGuardSupportMethods(classSource, loader);
+=168 1
+=1 1
++    static boolean hasClinitGuardSupportMethods(Object classSource, ClassLoader loader) {
++        return methodReader(classSource, JSPI_SUPPORT_CLASS,
++                supportMethod(loader, "clinitEnter", "BOOLEAN")) != null
++                && methodReader(classSource, JSPI_SUPPORT_CLASS,
++                        supportMethod(loader, "clinitExit", "VOID")) != null;

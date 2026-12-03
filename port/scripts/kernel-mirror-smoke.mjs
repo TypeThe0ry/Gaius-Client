@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {fileURLToPath} from "node:url";
 import vm from "node:vm";
-import {loadProfiles, loadManifest, enableTable} from "../tools/kernelmirror/kernelmirror.mjs";
+import {loadProfiles, loadManifest, metadataPath, enableTable} from "../tools/kernelmirror/kernelmirror.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const manifest = loadManifest(fileURLToPath(new URL("../native/kernel-mirror.toml", import.meta.url)));
+const manifest = loadManifest(metadataPath(root, "port/native/kernel-mirror.toml"));
 const quarantined = loadProfiles(root).filter(profile => profile.kernelMirror?.quarantined?.mesher);
 assert.ok(quarantined.length > 0, "a streaming mesher quarantine must remain in profile metadata");
 for (const profile of quarantined) {
-    const baseline = readFileSync(new URL(`../mc/profiles/${profile.id}/kernel-mirror.lock`, import.meta.url), "utf8");
+    const baseline = readFileSync(metadataPath(root, `port/mc/profiles/${profile.id}/kernel-mirror.lock`), "utf8");
     const decision = enableTable(profile, manifest, baseline, JSON.parse(baseline));
     assert.equal(decision.kernels.mesher.enabled, false);
     assert.ok(decision.kernels.mesher.reasons.includes("PROFILE_DEFAULT_OFF"));

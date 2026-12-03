@@ -10,6 +10,7 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 import org.teavm.classlib.java.lang.TModernRuntimeSupport;
 import org.teavm.jso.JSBody;
+import org.teavm.jso.JSExport;
 import org.teavm.jso.typedarrays.Float64Array;
 
 /**
@@ -171,10 +172,6 @@ public final class BrowserRenderScheduler {
     private static boolean telemetryEveryCall;
     /** A skipped snapshot is written when its interval ends, so the last state is not lost. */
     private static boolean telemetryFlushArmed;
-    private static boolean fastProfileInitialized;
-    private static boolean fastProfile;
-    private static boolean frameTailProfileInitialized;
-    private static boolean frameTailProfile;
     private static boolean adaptiveInstallInitialized;
     private static boolean adaptiveInstall;
     private static int frameTasks;
@@ -272,24 +269,43 @@ public final class BrowserRenderScheduler {
     private static long uberNodeCleanupDeferrals;
     private static long uberNodeCleanupDeadlineNanos;
 
+    private static final Budget baseBudget = selectBaseBudget();
+    /** The renderer reads the selected budget directly, including in the RD8 hot path. */
+    private static Budget activeBudget = baseBudget;
+
     private BrowserRenderScheduler() {
     }
 
-    private static boolean fastProfile() {
-        if (!fastProfileInitialized) {
-            fastProfile = detectFastProfile();
-            fastProfileInitialized = true;
+    private static Budget selectBaseBudget() {
+        if (JsArrays.LINEAR_MEMORY && frameTailRequested()) {
+            return FRAME_TAIL_BUDGET;
         }
-        return fastProfile;
+        return detectFastProfile() ? FAST_BUDGET : NORMAL_BUDGET;
     }
 
     private static Budget budget() {
-        if (!frameTailProfileInitialized) {
-            frameTailProfile = JsArrays.LINEAR_MEMORY && frameTailRequested();
-            frameTailProfileInitialized = true;
+        return activeBudget;
+    }
+
+    /** Switches budgets on guard window transitions. The reduced budget exists only in that window. */
+    @JSExport
+    public static void setTpGuardBudget(boolean active) {
+        if (active == (activeBudget != baseBudget)) {
+            return;
         }
-        if (frameTailProfile) return FRAME_TAIL_BUDGET;
-        return fastProfile() ? FAST_BUDGET : NORMAL_BUDGET;
+        activeBudget = active ? new Budget(
+                baseBudget.maxTasksPerFrame(),
+                Math.min(baseBudget.queueHighWater(), 8),
+                baseBudget.frameWorkNanos(),
+                Math.max(4, baseBudget.maxUploadAllocationsPerFrame() / 2),
+                baseBudget.uploadWorkNanos(),
+                baseBudget.uploadBytesPerFrame(),
+                baseBudget.compileRunsDuringUploadPerFrame(),
+                Math.min(baseBudget.maxPlannedSectionsPerExtract(), 2),
+                Math.max(256L * 1024L, baseBudget.installBytesPerFrame() / 2L),
+                baseBudget.installNanosPerFrame()) : baseBudget;
+        adaptiveInstallBytes = 0L;
+        adaptiveInstallNanos = 0L;
     }
 
     private static int effectiveMaxTasksPerFrame() {
@@ -523,8 +539,10 @@ public final class BrowserRenderScheduler {
         updateHighWaterState();
         int planned = Math.max(0, alreadyPlanned);
         int queuedWork = queuedSectionWork();
-        boolean allowed = planned < budget().maxPlannedSectionsPerExtract()
-                && queuedWork + planned < effectiveQueueHighWater();
+        int maxPlanned = budget().maxPlannedSectionsPerExtract();
+        int highWater = effectiveQueueHighWater();
+        boolean allowed = planned < maxPlanned
+                && queuedWork + planned < highWater;
         if (!allowed) {
             backpressureEvents++;
         }

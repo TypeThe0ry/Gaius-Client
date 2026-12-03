@@ -1,0 +1,22 @@
+{
+  "org/teavm/classlib/java/io/TFileInputStream.java": "d4fae1f782d71cd1d3243598931e0f014bc3609961f1bff35e4f7c961b8929aa",
+  "org/teavm/classlib/java/io/TFileOutputStream.java": "70944ff487990555e5fa5d8455b523375cf7ad9470d5df6eea25cf3d036874ba",
+  "org/teavm/classlib/java/io/TInputStreamReader.java": "b3ae6d7d4bd574a5f56df8cfc650eb70ea46e42cdfcb2b9df410cd535b4c6583",
+  "org/teavm/classlib/java/nio/TByteOrder.java": "7a73b6fcc4ad08811ec696b43467c3c5fa7bc1642e17453d3e0f2c50d1e90dd6",
+  "org/teavm/classlib/java/text/TDecimalFormatParser.java": "94cad354f11028f82221d6b9006e286e661600b0aaf38ecb4845e63f354fbd9d",
+  "org/teavm/classlib/java/util/THashSet.java": "86cfed3ac6b7f208aab707e25a96b0e79c4ed8dcbeb68905a019c0eb16168580",
+  "org/teavm/classlib/java/util/stream/doubleimpl/TDistinctDoubleStreamImpl.java": "6837104723f8d01d5b3ecf222a3893e2daada6c3f2f87bc9ac783f9ebe0e7ba7",
+  "org/teavm/classlib/java/util/stream/doubleimpl/TSimpleDoubleStreamSpliterator.java": "df9d3b6b9c09817123fa9933130bb9839092f8ff4acbe9ec81e0f3a96eceef40",
+  "org/teavm/classlib/java/util/stream/impl/TDistinctStreamImpl.java": "47ef0d694c78d002d193818f5da9c66600339c0dd2603733e06c5949c71b2629",
+  "org/teavm/classlib/java/util/stream/impl/TSimpleStreamSpliterator.java": "a6769037e6decee9f2e08ffdad3e622add6500a16a2a58766bf422ea1dbec340",
+  "org/teavm/classlib/java/util/stream/impl/TSortedStreamImpl.java": "7d9e0be57c1d15c011ec320b06324c1a3642ddffa061361a53af7dbad9f155b5",
+  "org/teavm/classlib/java/util/stream/impl/TStreamOverSpliterator.java": "d989b4f0d9e976446b1489a9467c67d15e16bc67b1041049a95403ce2b9bfe7c",
+  "org/teavm/classlib/java/util/stream/impl/TStreamOverSpliteratorSupplier.java": "51150e438a0711cf25a8ed12238cd9a7fcde3060cdaceabe3a9e420dc08ba19a",
+  "org/teavm/classlib/java/util/stream/intimpl/TDistinctIntStreamImpl.java": "f39a60fc33262f89e3b8b86993cb6ca8b3416a8f067f6c8f45a6863b4eef1e09",
+  "org/teavm/classlib/java/util/stream/intimpl/TSimpleIntStreamSpliterator.java": "cfa2fc07d35ff2467cabf9da85c90e6c8c7189a9bb569dd4b18818f137663821",
+  "org/teavm/classlib/java/util/stream/longimpl/TDistinctLongStreamImpl.java": "c1431e62753e153776eab3c684fba08e4f78e46c35524afa18900d7e48afff48",
+  "org/teavm/classlib/java/util/stream/longimpl/TSimpleLongStreamSpliterator.java": "31ca6dd4312a2075c0de740a8a4584109b45e1ec9fac196742757f0b8d7ee62c",
+  "org/teavm/classlib/java/util/zip/TDeflater.java": "7572da215fe89fd87f4da52c9bd365b67d02e5f589554c4da107b81ded690955",
+  "org/teavm/classlib/java/util/zip/TDeflaterOutputStream.java": "b1a717784a9587791b6003b6cfed5dfb78d66bbe12703a143e3ed5537153008f",
+  "org/teavm/classlib/java/util/zip/TInflaterInputStream.java": "9ac8387e6987676adad3994706acca21cdbdc68b6bc83429b82a4360d7d6adb3"
+}

@@ -388,6 +388,10 @@ public final class StoragePatches {
      * long as that class keeps the two method signatures.
      */
     public static void patchPalettedContainerBrowserEncode(String jar, Path output) throws IOException {
+        // PERF-only accessor seam for FeaturesCodec263: this patch deliberately keeps the
+        // vanilla method descriptors exact and fails closed through find(...) if the target
+        // shape changes. The FEATURES encoder may use the patched container accessor on
+        // TeaVM; HotSpot harnesses retain their reflection fallback until the patch is applied.
         String owner = "net/minecraft/world/level/chunk/PalettedContainer";
         String codec = "com/mojang/serialization/Codec";
         ClassNode node = read(jar, owner + ".class");

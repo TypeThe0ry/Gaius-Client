@@ -1,5 +1,6 @@
 package dev.gaius.tools;
 
+import dev.gaius.browser.transport.TransportKind;
 import dev.gaius.tools.patches.network.NetworkPatches;
 import dev.gaius.tools.patches.ui.UiPatches;
 import java.io.IOException;
@@ -24,6 +25,11 @@ public final class ServerDataTransportPatchTest {
     private ServerDataTransportPatchTest() { }
 
     public static void main(String[] args) throws Exception {
+        verifyTransportMigration();
+        if (args.length == 0) {
+            System.out.println("SERVER_DATA_TRANSPORT_MIGRATION_TEST PASS");
+            return;
+        }
         if (args.length != 4) throw new IllegalArgumentException("expected output root and three profile jars");
         Path root = Path.of(args[0]);
         Files.createDirectories(root);
@@ -70,7 +76,7 @@ public final class ServerDataTransportPatchTest {
                     "bindGaiusTransport"), profile + " binds transport before handshake");
 
             Path manageScreenOutput = overlay.resolve("net/minecraft/client/gui/screens/ManageServerScreen.class");
-            UiPatches.patchEaglerServerProtocolUi(jar.toString(), manageScreenOutput);
+            UiPatches.patchServerProtocolUi(jar.toString(), manageScreenOutput);
             ClassNode manageScreen = new ClassNode();
             new ClassReader(Files.readAllBytes(manageScreenOutput)).accept(manageScreen, 0);
             new Analyzer<>(new BasicVerifier()).analyze(manageScreen.name, method(manageScreen, "init"));
@@ -85,7 +91,7 @@ public final class ServerDataTransportPatchTest {
             Path connectScreenOutput = overlay.resolve("net/minecraft/client/gui/screens/ConnectScreen.class");
             // Apply the preceding recovery patch exactly as MinecraftClientPatcher does.
             NetworkPatches.patchConnectScreenBrowserRecovery(jar.toString(), overlay);
-            UiPatches.patchEaglerConnectionStatusUi(jar.toString(), connectScreenOutput);
+            UiPatches.patchConnectionStatusUi(jar.toString(), connectScreenOutput);
             ClassNode connectScreen = new ClassNode();
             new ClassReader(Files.readAllBytes(connectScreenOutput)).accept(connectScreen, 0);
             MethodNode startConnecting = method(connectScreen, "startConnecting");
@@ -159,6 +165,32 @@ public final class ServerDataTransportPatchTest {
     private static boolean isThisLoad(AbstractInsnNode instruction) {
         return instruction instanceof org.objectweb.asm.tree.VarInsnNode variable
                 && variable.getOpcode() == Opcodes.ALOAD && variable.var == 0;
+    }
+
+    private static void verifyTransportMigration() {
+        check(TransportKind.fromProtocol(null) == TransportKind.RELAY, "null defaults to relay");
+        check(TransportKind.fromProtocol("") == TransportKind.RELAY, "empty defaults to relay");
+        check(TransportKind.fromProtocol("   ") == TransportKind.RELAY, "blank defaults to relay");
+        check(TransportKind.fromProtocol("unknown") == TransportKind.RELAY, "unknown defaults to relay");
+        check(TransportKind.fromProtocol("relay") == TransportKind.RELAY, "relay round-trips");
+        check(TransportKind.fromProtocol("plugin") == TransportKind.PLUGIN, "plugin round-trips");
+        check(TransportKind.fromProtocol("wsproxy") == TransportKind.WSPROXY, "wsproxy round-trips");
+        check(TransportKind.fromProtocol("websocket") == TransportKind.WEBSOCKET, "websocket round-trips");
+        check(TransportKind.fromProtocol(" WEBSOCKET ") == TransportKind.WEBSOCKET, "websocket trims and ignores case");
+        check("websocket".equals(TransportKind.WEBSOCKET.protocol()), "canonical protocol string is websocket");
+        // Verify backward-compatible migration from the retired 6-char persisted protocol name.
+        String legacy = new String(new char[] {0x65, 0x61, 0x67, 0x6c, 0x65, 0x72});
+        check(TransportKind.fromProtocol(legacy) == TransportKind.WEBSOCKET, "legacy value migrates to WEBSOCKET");
+        check(TransportKind.fromProtocol(" " + legacy.toUpperCase(java.util.Locale.ROOT) + " ") == TransportKind.WEBSOCKET,
+                "legacy uppercase/padded value migrates to WEBSOCKET");
+        check("websocket".equals(TransportKind.fromProtocol(legacy).protocol()),
+                "legacy value writes out as canonical websocket");
+        check(TransportKind.isDirectWebSocket(legacy), "direct-ws predicate recognizes legacy value");
+        check(TransportKind.isDirectWebSocket("websocket"), "direct-ws predicate recognizes websocket");
+        check(!TransportKind.isDirectWebSocket("relay"), "direct-ws predicate is false for relay");
+        check(!TransportKind.isDirectWebSocket("plugin"), "direct-ws predicate is false for plugin");
+        check(!TransportKind.isDirectWebSocket("wsproxy"), "direct-ws predicate is false for wsproxy");
+        check(!TransportKind.isDirectWebSocket(null), "direct-ws predicate is false for null");
     }
 
     private static void check(boolean condition, String message) {

@@ -6,5 +6,20 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+features-kernel = []
+host-math = []
+mutate = []
+coverage-sim = []
+
 [dependencies]
 gaius-noise.workspace = true
+libm = "0.2.16"
+
+[[bin]]
+name = "gaius-features-exec"
+path = "src/bin/features_exec.rs"
+
+[[example]]
+name = "wp6_coverage"
+required-features = ["coverage-sim"]

@@ -57,11 +57,11 @@ check("worldgen visibility hint keeps visible chunks ahead of off-screen chunks"
   assert.ok(P.score(visibleNear, predictor, 0) < P.score(visibleFar, predictor, 0));
   assert.equal(P.visibilityPriorityEligible({kernel: "worldgen", kind: "biomes"}), true);
   assert.equal(P.visibilityPriorityEligible({kernel: "worldgen", kind: "surface"}), true);
-  assert.equal(P.visibilityPriorityEligible({kernel: "worldgen", kind: "features"}), false);
+  assert.equal(P.visibilityPriorityEligible({kernel: "worldgen", kind: "features"}), true);
   assert.equal(P.classify({kernel: "worldgen", kind: "load_generator", cx: 1, cz: 0, visible: false}, predictor),
     P.PRIORITY.NEAR_GEN, "generator setup retains its existing class and ignores camera visibility");
   assert.equal(P.classify({kernel: "worldgen", kind: "features", cx: 1, cz: 0, visible: false}, predictor),
-    P.PRIORITY.NEAR_GEN, "unknown or order-dependent stages ignore camera visibility");
+    P.PRIORITY.FAR_GEN, "feature jobs follow the same nearest-player ordering as other worldgen jobs");
 });
 
 check("starved P1 and P2 jobs compete one class up; far and background work never does", () => {

@@ -28,8 +28,9 @@
 // that every new instance runs before its first real job, so a worker that was just spawned,
 // respawned after a crash or reloaded after an idle unload does not answer its first job with
 // "table missing". A submitted job whose kind is in options.primeKinds (load_model_table by
-// default) becomes its kernel's primer automatically; setPrimer sets or clears one directly. The
-// retained primer payload counts against the memory budget, and so does the state it creates in
+// default) becomes a retained primer automatically; setPrimer adds or replaces one registration,
+// or clears all registrations with null. Worldgen loads are retained by kind and generator key.
+// Retained payloads count against the memory budget, and so does the state they create in
 // each instance (estimated by its size until the worker reports its memory).
 //
 // Memory pressure: when the heap pressure (performance.memory, or the level the page reports
@@ -85,6 +86,8 @@
     trimPressure: 0.85,
     trimIntervalMs: 15000,
     maxPendingRequests: 256,
+    maxPrimersPerKernel: 16,
+    maxPrimerBytes: 64 * 1024 * 1024,
     // A remote client may attach several response listeners to one deduplicated job, but
     // that listener list must remain bounded even when a caller retries the same request.
     maxPendingWaiters: 256,
@@ -124,6 +127,15 @@
       return new Uint8Array(buffer, byteOffset, byteLength).slice().buffer;
     }
     throw new TypeError("kernel payload must be a buffer or a view of one");
+  }
+
+  // Worldgen load jobs carry their generator key at the start of the GKJB payload.
+  function primerKey(kind, bytes) {
+    if ((kind === "load_generator" || kind === "load_features") && bytes.byteLength >= 40) {
+      const view = new DataView(bytes);
+      if (view.getUint32(0, true) === 0x424a4b47) return kind + ":" + view.getUint32(16, true);
+    }
+    return kind;
   }
 
   function decodeBase64(text) {
@@ -481,6 +493,7 @@
       this.switches = switches;
       this.idleUnloadMs = switches.idleUnloadMs === null
         ? options.idleUnloadMs : Math.max(1000, Number(switches.idleUnloadMs));
+      this.baseIdleUnloadMs = this.idleUnloadMs;
       this.enabled = switches.enabled && features.wasm && features.workers;
       this.sharedMemory = features.sharedMemory && options.sharedMemory !== "off";
       const nav = global.navigator || {};
@@ -499,6 +512,8 @@
         this.plan.initial = Math.max(1, Math.min(options.maxSize, Math.floor(Number(options.size))));
         this.plan.ceiling = this.plan.initial;
       }
+      this.baseMaxSize = this.options.maxSize;
+      this.baseCeiling = this.plan.ceiling;
       this.sizer = new P.PoolSizer(this.plan, options.sizer);
       this.budget = new P.MemoryBudget(this.plan.budgetBytes);
       this.predictor = new P.MotionPredictor(options.motion);
@@ -575,7 +590,7 @@
         disabled: this.switches.off.has(name) ? "disabled-by-switch" : null,
         trapStreak: 0, loadFailures: 0, parked: [], stats: {completed: 0, failed: 0, totalExecMs: 0, maxExecMs: 0,
           totalQueueMs: 0, maxQueueMs: 0, totalLatencyMs: 0, maxLatencyMs: 0},
-        compileMs: 0, compileError: null, primer: null,
+        compileMs: 0, compileError: null, primer: null, primers: new Map(),
       };
       const kinds = spec && Array.isArray(spec.kinds) ? spec.kinds : [];
       for (const kind of kinds) {
@@ -732,7 +747,7 @@
       } catch (error) {
         return Promise.reject(error);
       }
-      if (this.primeKinds.has(kind)) this.setPrimer(kernel.name, {kind, payload: buffer, version});
+      if (this.primeKinds.has(kind)) this.setPrimer(kernel.name, {kind, payload: buffer, version}, false);
       const P = this.P;
       const job = {
         id: this.nextJobId++, seq: this.seq++, kernel: kernel.name, kind, key, userKey: o.key, version,
@@ -871,49 +886,57 @@
     // --- primers -----------------------------------------------------------------------------
 
     // primer: {kind, payload (ArrayBuffer or view, kept as a copy), version?} or null to clear.
-    // An older version never replaces a newer primer.
-    setPrimer(name, primer) {
+    // Versions are independent for every kind and generator slot.
+    setPrimer(name, primer, primeLoaded = true) {
       const kernel = this.kernels.get(name);
-      if (!kernel) return false;
+      if (!kernel || this.terminated) return false;
       if (!primer) {
         kernel.primer = null;
+        kernel.primers.clear();
         this.budget.setInstance("primer:" + name, 0);
         return true;
       }
-      const version = finite(primer.version) ? primer.version : 0;
-      if (kernel.primer && version < kernel.primer.version) return false;
       let bytes;
-      try {
-        bytes = toArrayBuffer(primer.payload).slice(0);
-      } catch (_) {
-        return false;
-      }
-      kernel.primer = {kind: String(primer.kind), payload: bytes, version};
-      this.budget.setInstance("primer:" + name, bytes.byteLength);
+      try { bytes = toArrayBuffer(primer.payload).slice(0); } catch (_) { return false; }
+      const kind = String(primer.kind);
+      if (!global.GaiusKernelMirror || !global.GaiusKernelMirror.allowed(kind, name, this.options.profileId)) return false;
+      const key = primerKey(kind, bytes);
+      const version = finite(primer.version) ? primer.version : 0;
+      const previous = kernel.primers.get(key);
+      if (previous && version < previous.version) return false;
+      let size = bytes.byteLength;
+      for (const [entryKey, entry] of kernel.primers) if (entryKey !== key) size += entry.payload.byteLength;
+      if ((!previous && kernel.primers.size >= this.options.maxPrimersPerKernel) || size > this.options.maxPrimerBytes) return false;
+      kernel.primer = {kind, payload: bytes, version};
+      kernel.primers.set(key, kernel.primer);
+      this.budget.setInstance("primer:" + name, size);
+      // Already loaded instances need new registrations too.
+      for (const slot of this.slots) if (primeLoaded && !slot.dead && slot.loaded.has(name)) this.primeSlot(slot, kernel, [kernel.primer]);
       return true;
     }
 
-    // Posts the kernel's primer to a worker right behind its load message, so it runs before
-    // any job of that instance. Its result only updates the memory figures.
-    primeSlot(slot, kernel) {
-      const primer = kernel.primer;
-      if (!primer || slot.dead) return false;
-      if (!global.GaiusKernelMirror || !global.GaiusKernelMirror.allowed(primer.kind, kernel.name, this.options.profileId)) return false;
-      const id = this.nextJobId++;
-      const payload = primer.payload.slice(0);
-      try {
-        slot.worker.postMessage({type: "job", id, kernel: kernel.name, kind: primer.kind, payload},
-          isSharedArrayBuffer(payload) ? [] : [payload]);
-      } catch (_) {
-        this.stats.primeErrors++;
-        return false;
+    primeSlot(slot, kernel, entries) {
+      if (slot.dead) return false;
+      let sent = false;
+      let retainedBytes = 0;
+      for (const primer of entries || kernel.primers.values()) {
+        if (!global.GaiusKernelMirror || !global.GaiusKernelMirror.allowed(primer.kind, kernel.name, this.options.profileId)) continue;
+        const id = this.nextJobId++;
+        const payload = primer.payload.slice(0);
+        try {
+          slot.worker.postMessage({type: "job", id, kernel: kernel.name, kind: primer.kind, payload},
+            isSharedArrayBuffer(payload) ? [] : [payload]);
+        } catch (_) { this.stats.primeErrors++; continue; }
+        slot.primers.set(id, kernel.name);
+        retainedBytes += primer.payload.byteLength;
+        sent = true;
       }
-      slot.primers.set(id, kernel.name);
-      // The instance holds the primed state before the worker reports its memory.
-      const key = slot.id + ":" + kernel.name;
-      const known = this.budget.instances.get(key) || 0;
-      this.budget.setInstance(key, Math.max(known, this.options.instanceEstimateBytes + payload.byteLength));
-      return true;
+      if (sent) {
+        const key = slot.id + ":" + kernel.name;
+        const known = this.budget.instances.get(key) || 0;
+        this.budget.setInstance(key, Math.max(known, this.options.instanceEstimateBytes + retainedBytes));
+      }
+      return sent;
     }
 
     finishPrimer(slot, message) {
@@ -1046,10 +1069,29 @@
 
     pickSlot(job) {
       const P = this.P;
-      const limit = job.cls <= P.PRIORITY.NEAR_GEN ? 2 : 1;
+      const isFeatures = job.kind === "features";
+      const isRenderKernel = job.kernel === "mesher" || job.kernel === "light";
+      const limit = isFeatures ? 1 : (job.cls <= P.PRIORITY.NEAR_GEN ? 2 : 1);
       let anyLoaded = false;
+      let activeCount = 0;
+      let featuresInFlight = 0;
       for (const slot of this.slots) {
-        if (!slot.dead && slot.loaded.has(job.kernel)) anyLoaded = true;
+        if (slot.dead) continue;
+        if (!slot.draining && slot.ready) activeCount++;
+        if (slot.loaded.has(job.kernel)) anyLoaded = true;
+        if (isFeatures) {
+          for (const other of slot.inflight.values()) {
+            if (other.kind === "features") {
+              featuresInFlight++;
+              break;
+            }
+          }
+        }
+      }
+      // Keep at least half of a multi-worker pool available for fast render kernels (mesher/light).
+      if (isFeatures && activeCount >= 3) {
+        const featuresCap = Math.max(1, Math.min(3, Math.floor(activeCount / 2)));
+        if (featuresInFlight >= featuresCap) return null;
       }
       let best = null;
       let bestRank = Infinity;
@@ -1057,10 +1099,16 @@
         if (!slot.ready || slot.dead || slot.draining) continue;
         const n = slot.inflight.size;
         if (n >= limit) continue;
-        // Never park a job behind far or background work already queued in that worker.
+        // Never park a job behind far or background work already queued in that worker, and never
+        // park fast render kernels (mesher/light) behind a long-running FEATURES job.
         if (n > 0) {
           let blocked = false;
-          for (const other of slot.inflight.values()) if (other.cls > P.PRIORITY.NEAR_GEN) blocked = true;
+          for (const other of slot.inflight.values()) {
+            if (other.cls > P.PRIORITY.NEAR_GEN || (isRenderKernel && other.kind === "features")) {
+              blocked = true;
+              break;
+            }
+          }
           if (blocked) continue;
         }
         const loaded = slot.loaded.get(job.kernel);
@@ -1072,6 +1120,11 @@
           rank += 3;
         } else if (loaded.state !== "ready") {
           rank += 1;
+        }
+        // Keep FEATURES concentrated on workers that already hold worldgen state rather than
+        // spreading across every render worker.
+        if (isFeatures && slot.loaded.has("mesher") && !loaded) {
+          rank += 2;
         }
         if (rank < bestRank) {
           best = slot;
@@ -1086,7 +1139,7 @@
       return b.instanceBytes + b.inflightBytes + this.options.instanceEstimateBytes <= b.limit;
     }
 
-    // skipPrimer: the job that triggers the load is itself a primer job.
+    // skipPrimer identifies only the registration performed by the triggering job.
     loadKernel(slot, kernel, skipPrimer) {
       const generation = (slot.generations.get(kernel.name) || 0) + 1;
       slot.generations.set(kernel.name, generation);
@@ -1110,7 +1163,7 @@
           slot.loaded.set(kernel.name, {state: "loading", generation, memoryBytes: 0, lastUsed: now(), memory: message.memory || null});
           this.budget.setInstance(slot.id + ":" + kernel.name, this.options.instanceEstimateBytes);
           this.stats.loads++;
-          if (!skipPrimer) this.primeSlot(slot, kernel);
+          this.primeSlot(slot, kernel, Array.from(kernel.primers.entries()).filter(([key]) => key !== skipPrimer).map(([, entry]) => entry));
           return true;
         } catch (error) {
           // Engines that cannot clone a WebAssembly.Module into a Worker get the bytes instead.
@@ -1144,13 +1197,13 @@
       const bytes = kernel.bytes.slice(0);
       slot.worker.postMessage({type: "load", kernel: kernel.name, generation, bytes}, [bytes]);
       this.stats.loads++;
-      if (!skipPrimer) this.primeSlot(slot, kernel);
+      this.primeSlot(slot, kernel, Array.from(kernel.primers.entries()).filter(([key]) => key !== skipPrimer).map(([, entry]) => entry));
     }
 
     dispatch(slot, job) {
       const kernel = this.kernels.get(job.kernel);
       if (!slot.loaded.has(job.kernel)) {
-        const skipPrimer = !!kernel.primer && kernel.primer.kind === job.kind;
+        const skipPrimer = primerKey(job.kind, job.payload);
         if (!this.loadKernel(slot, kernel, skipPrimer)) {
           // The bytes path may have to fetch first; jobs for this slot wait for the load
           // message so the worker never sees a job before its kernel.
@@ -1551,12 +1604,60 @@
       return value;
     }
 
+    // Dynamically caps or restores the pool ceiling without recreating the runtime. Shrinking
+    // retires idle surplus workers immediately so their V8 isolates leave the shared 4 GiB cage.
+    setMaxSize(maxSize) {
+      const baseMax = finite(this.baseMaxSize) && this.baseMaxSize >= 1 ? this.baseMaxSize : this.options.maxSize;
+      const baseCeiling = finite(this.baseCeiling) && this.baseCeiling >= 1 ? this.baseCeiling : this.plan.ceiling;
+      const capped = maxSize !== null && maxSize !== undefined && finite(Number(maxSize)) && Number(maxSize) >= 1
+        ? Math.max(1, Math.min(baseMax, Math.floor(Number(maxSize))))
+        : baseMax;
+      const nextCeiling = Math.max(1, Math.min(baseCeiling, capped));
+      this.options.maxSize = capped;
+      this.plan.ceiling = nextCeiling;
+      this.sizer.max = nextCeiling;
+      if (this.sizer.size > nextCeiling) this.sizer.size = nextCeiling;
+      this.reconcile(false);
+      return this.sizer.max;
+    }
+
+    setIdleUnloadMs(ms) {
+      const next = ms !== null && ms !== undefined && finite(Number(ms)) && Number(ms) >= 1000
+        ? Math.floor(Number(ms))
+        : this.baseIdleUnloadMs;
+      const tightened = next < this.idleUnloadMs;
+      this.idleUnloadMs = next;
+      if (tightened && !this.terminated && this.enabled) this.unloadIdleInstances(now());
+      return this.idleUnloadMs;
+    }
+
     // Heap pressure reported by the page (e.g. the Java side seeing allocation failures); it
     // counts for 10 s. A level at the trim threshold trims the workers right away.
     reportPressure(level) {
       this.externalPressure = Math.max(0, Math.min(1, Number(level) || 0));
       this.externalPressureAt = now();
       if (this.externalPressure >= this.options.trimPressure) this.maybeTrim(this.externalPressureAt);
+    }
+
+    // Requests a rate-limited scratch/pool trim across loaded workers without raising
+    // externalPressure (so PoolSizer keeps the configured worker count instead of shrinking to 1).
+    trimNow() {
+      if (this.terminated || !this.enabled) return false;
+      const t = now();
+      if (t - this.lastTrimAt < this.options.trimIntervalMs) return false;
+      let sent = 0;
+      for (const slot of this.slots) {
+        if (slot.dead || slot.loaded.size === 0) continue;
+        try {
+          slot.worker.postMessage({type: "trim"});
+          sent++;
+        } catch (_) { /* gone */ }
+      }
+      if (sent > 0) {
+        this.lastTrimAt = t;
+        this.stats.trims++;
+      }
+      return sent > 0;
     }
 
     heapPressure() {
@@ -1632,6 +1733,9 @@
       for (const kernel of this.kernels.values()) {
         for (const job of kernel.parked.slice()) this.settle(job, error);
         kernel.parked = [];
+        kernel.primer = null;
+        kernel.primers.clear();
+        this.budget.setInstance("primer:" + kernel.name, 0);
       }
       for (const slot of this.slots.slice()) {
         for (const job of slot.inflight.values()) {
@@ -1715,6 +1819,12 @@
       port.onmessage = (event) => {
         const message = event.data;
         if (!message || this.terminated || !this.portDetach.has(port)) return;
+        if (message.type === "primer") {
+          const kind = message.primer && String(message.primer.kind);
+          const name = message.kernel || (kind && global.GaiusKernelMirror && global.GaiusKernelMirror.family(kind));
+          if (name) this.setPrimer(name, message.primer);
+          return;
+        }
         if (message.type === "submit") {
           const opts = Object.assign({}, message.opts || {}, {kernel: message.kernel});
           const key = opts.key == null ? null : prefix + String(opts.key);
@@ -1857,6 +1967,7 @@
           variant: kernel.variant, disabled: kernel.disabled, compileMs: kernel.compileMs,
           compileError: kernel.compileError, parked: kernel.parked.length,
           primer: kernel.primer ? {kind: kernel.primer.kind, bytes: kernel.primer.payload.byteLength} : null,
+          primers: Array.from(kernel.primers, ([key, value]) => ({key, kind: value.kind, bytes: value.payload.byteLength, version: value.version})),
           completed: kernel.stats.completed, failed: kernel.stats.failed,
           meanExecMs: kernel.stats.completed ? kernel.stats.totalExecMs / kernel.stats.completed : 0,
           maxExecMs: kernel.stats.maxExecMs,
@@ -1978,6 +2089,16 @@
             reject(error);
           }
         });
+      },
+      setPrimer(primer, kernel) {
+        const name = kernel || (primer && global.GaiusKernelMirror && global.GaiusKernelMirror.family(String(primer.kind)));
+        if (!name) return false;
+        if (primer && (!global.GaiusKernelMirror || !global.GaiusKernelMirror.allowed(primer.kind, name))) return false;
+        try {
+          const retained = primer ? {kind: String(primer.kind), payload: toArrayBuffer(primer.payload).slice(0), version: primer.version} : null;
+          port.postMessage({type: "primer", kernel: name, primer: retained});
+          return true;
+        } catch (_) { return false; }
       },
       cancel(key, kernel) {
         port.postMessage({type: "cancel", key, kernel: kernel || null});

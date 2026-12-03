@@ -1,7 +1,9 @@
 package io.netty.channel.browser;
 
+import dev.gaius.browser.HostClock;
 import dev.gaius.browser.HostLoop;
 import dev.gaius.browser.JsArrays;
+import dev.gaius.browser.JsBatch;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.AbstractChannel;
@@ -26,7 +28,7 @@ import org.teavm.jso.typedarrays.Int8Array;
 
 /** Netty channel backed by Gaius' WebSocket-to-TCP browser bridge. */
 public final class BrowserWebSocketChannel extends AbstractChannel {
-    private static final AttributeKey<String> EAGLER_URL = AttributeKey.valueOf("gaius.transport.eaglerUrl");
+    private static final AttributeKey<String> WEBSOCKET_URL = AttributeKey.valueOf("gaius.transport.websocketUrl");
     private static final AttributeKey<String> ACTIVE_TRANSPORT = AttributeKey.valueOf("gaius.transport.active");
     private static final AttributeKey<Integer> RELAY_WARMUP_ATTEMPT =
             AttributeKey.valueOf("gaius.relayWarmupAttempt");
@@ -55,6 +57,8 @@ public final class BrowserWebSocketChannel extends AbstractChannel {
     // continuations low-latency, but do not spin a sendSocket(false) retry at 0 ms
     // while the browser-side queue is still blocked.
     private static final int OUTBOUND_BACKPRESSURE_RETRY_DELAY_MILLIS = 4;
+    private static final int LINEAR_INBOUND_SCRATCH_BYTES = 65536;
+    private static final byte[] EMPTY_BYTES = new byte[0];
     private static final EventLoop INLINE_EVENT_LOOP = new BrowserInlineEventLoop();
     private static BrowserWebSocketChannel[] channels =
             new BrowserWebSocketChannel[INITIAL_CHANNEL_CAPACITY];
@@ -70,7 +74,7 @@ public final class BrowserWebSocketChannel extends AbstractChannel {
     // Sample the diagnostic switch once per channel after the bridge is initialized.  The
     // default-off pump path then has no per-pump JS bridge crossings or diagnostic allocations.
     private boolean arrivalTimelineTracing;
-    private boolean eagler;
+    private boolean directWebSocket;
     private boolean remoteTransportKnown;
     private boolean open = true;
     private boolean active;
@@ -369,14 +373,24 @@ public final class BrowserWebSocketChannel extends AbstractChannel {
                 scheduleOutboundContinuation();
                 return;
             }
-            int chunkLength = eagler ? readableBytes : Math.min(
+            int chunkLength = directWebSocket ? readableBytes : Math.min(
                     MAX_OUTBOUND_BYTES_PER_PUMP - bytesWritten,
                     readableBytes - pendingOutboundOffset);
-            Int8Array chunk = copyBytes(
-                    buffer,
-                    buffer.readerIndex() + pendingOutboundOffset,
-                    chunkLength);
-            if (!sendSocket(socketId, chunk)) {
+            boolean sent;
+            if (JsBatch.enabled() && JsArrays.LINEAR_MEMORY) {
+                sent = sendSocketLinear(
+                        socketId,
+                        buffer,
+                        buffer.readerIndex() + pendingOutboundOffset,
+                        chunkLength);
+            } else {
+                Int8Array chunk = copyBytes(
+                        buffer,
+                        buffer.readerIndex() + pendingOutboundOffset,
+                        chunkLength);
+                sent = sendSocket(socketId, chunk);
+            }
+            if (!sent) {
                 // Keep the current ByteBuf in ChannelOutboundBuffer. The browser bridge is
                 // applying backpressure; removing it here would silently lose protocol bytes.
                 if (isSocketClosed(socketId)) {
@@ -418,10 +432,10 @@ public final class BrowserWebSocketChannel extends AbstractChannel {
                 ? local
                 : InetSocketAddress.createUnresolved("browser", 0);
         active = true;
-        String eaglerUrl = hasAttr(EAGLER_URL) ? attr(EAGLER_URL).get() : null;
-        eagler = eaglerUrl != null;
-        Integer warmupAttempt = (!eagler && hasAttr(RELAY_WARMUP_ATTEMPT)) ? attr(RELAY_WARMUP_ATTEMPT).get() : null;
-        openSocket(socketId, host(remote), port(remote), warmupAttempt == null ? 0 : warmupAttempt, eaglerUrl);
+        String directWsUrl = hasAttr(WEBSOCKET_URL) ? attr(WEBSOCKET_URL).get() : null;
+        directWebSocket = directWsUrl != null;
+        Integer warmupAttempt = (!directWebSocket && hasAttr(RELAY_WARMUP_ATTEMPT)) ? attr(RELAY_WARMUP_ATTEMPT).get() : null;
+        openSocket(socketId, host(remote), port(remote), warmupAttempt == null ? 0 : warmupAttempt, directWsUrl);
         promise.trySuccess();
         pipeline().fireChannelActive();
     }
@@ -459,6 +473,36 @@ public final class BrowserWebSocketChannel extends AbstractChannel {
                     && bytesPumped < MAX_BYTES_PER_PUMP) {
                 if (framesPolled > 0 && monotonicMillis() - pumpStarted >= MAX_MILLIS_PER_PUMP) {
                     break;
+                }
+                if (JsBatch.enabled() && JsArrays.LINEAR_MEMORY) {
+                    byte[] linearBytes = pollInboundBytesLinear(socketId);
+                    if (linearBytes == null) {
+                        break;
+                    }
+                    framesPolled++;
+                    if (linearBytes.length > 0) {
+                        recordDecodedSlice(socketId, linearBytes.length);
+                        double pipelineStarted = 0.0;
+                        try {
+                            if (arrivalTimelineTracing) {
+                                recordArrivalPumpBoundary(
+                                        socketId, "pipeline-handoff", 0, linearBytes.length, 0.0);
+                                pipelineStarted = monotonicMillis();
+                            }
+                            pipeline.fireChannelRead(Unpooled.wrappedBuffer(linearBytes));
+                        } finally {
+                            if (arrivalTimelineTracing) {
+                                double pipelineElapsed = Math.max(
+                                        0.0, monotonicMillis() - pipelineStarted);
+                                recordArrivalPumpBoundary(
+                                        socketId, "pipeline-end", 1, linearBytes.length, pipelineElapsed);
+                            }
+                            finishDecodedSlice(socketId);
+                        }
+                        chunks++;
+                        bytesPumped += linearBytes.length;
+                    }
+                    continue;
                 }
                 Int8Array data = pollInbound(socketId);
                 if (data == null) {
@@ -545,6 +589,35 @@ public final class BrowserWebSocketChannel extends AbstractChannel {
         byte[] bytes = new byte[length];
         buffer.getBytes(index, bytes);
         return JsArrays.int8(bytes);
+    }
+
+    private static boolean sendSocketLinear(int id, ByteBuf buffer, int index, int length) {
+        byte[] bytes = new byte[length];
+        buffer.getBytes(index, bytes);
+        int addr = JsArrays.stageInt8(bytes, 0, length);
+        return sendSocketLinearJs(id, addr, length);
+    }
+
+    private static byte[] pollInboundBytesLinear(int id) {
+        int addr = JsArrays.scratch(LINEAR_INBOUND_SCRATCH_BYTES);
+        int length = pollInboundLinearJs(id, addr, LINEAR_INBOUND_SCRATCH_BYTES);
+        if (length == -1) {
+            return null;
+        }
+        if (length == 0) {
+            return EMPTY_BYTES;
+        }
+        if (length > 0) {
+            byte[] bytes = new byte[length];
+            JsArrays.readInt8At(addr, bytes, 0, length);
+            return bytes;
+        }
+        int actualLength = -length - 2;
+        int bigAddr = JsArrays.scratch(actualLength);
+        takeInboundOverflowLinearJs(bigAddr);
+        byte[] bytes = new byte[actualLength];
+        JsArrays.readInt8At(bigAddr, bytes, 0, actualLength);
+        return bytes;
     }
 
     private void scheduleOutboundContinuation() {
@@ -3304,9 +3377,9 @@ public final class BrowserWebSocketChannel extends AbstractChannel {
               }
             };
             }
-            state.open = function(id, host, port, warmupAttempt, eaglerUrl) {
-            if (typeof warmupAttempt === 'string' && eaglerUrl === undefined) {
-              eaglerUrl = warmupAttempt;
+            state.open = function(id, host, port, warmupAttempt, directWsUrl) {
+            if (typeof warmupAttempt === 'string' && directWsUrl === undefined) {
+              directWsUrl = warmupAttempt;
               warmupAttempt = 0;
             }
             const key = id|0;
@@ -3428,8 +3501,8 @@ public final class BrowserWebSocketChannel extends AbstractChannel {
               relayExhaustionWaitStarted: false,
               relayTargetLeaseKey: null
             };
-            entry.eagler = eaglerUrl != null;
-            entry.rawTransport = entry.eagler || state.rawTransportMode(normalizedHost);
+            entry.directWebSocket = directWsUrl != null;
+            entry.rawTransport = entry.directWebSocket || state.rawTransportMode(normalizedHost);
             state.channels.set(key, entry);
             state.stats.opened++;
             state.scheduleEventLoopGapProbe();
@@ -3481,7 +3554,7 @@ public final class BrowserWebSocketChannel extends AbstractChannel {
             recordConnectPhase(entry, 'open');
             if (entry.rawTransport) {
               state.cancelServerListWarmup(entry.warmupAttempt);
-              const rawUrl = state.rawTransportUrl(entry.host, eaglerUrl);
+              const rawUrl = state.rawTransportUrl(entry.host, directWsUrl);
               if (!rawUrl) {
                 fail(entry, 'Raw WebSocket transport requires a valid ws:// or wss:// target URL');
                 return;
@@ -3526,7 +3599,7 @@ public final class BrowserWebSocketChannel extends AbstractChannel {
               : new Uint8Array(0);
             const frameCount = source.byteLength === 0
               ? 1
-              : (entry.eagler ? 1 : Math.ceil(source.byteLength / maximumOutboundBytesPerTurn));
+              : (entry.directWebSocket ? 1 : Math.ceil(source.byteLength / maximumOutboundBytesPerTurn));
             if (entry.queuedBytes + source.byteLength > maximumOutboundQueueBytes ||
                 entry.queuedFrames + frameCount > maximumOutboundQueueFrames) {
               // Queue ByteBuf for retry; never drop protocol bytes.
@@ -3536,7 +3609,7 @@ public final class BrowserWebSocketChannel extends AbstractChannel {
               return false;
             }
             entry.outboundBackpressured = false;
-            if (entry.eagler || source.byteLength === 0) {
+            if (entry.directWebSocket || source.byteLength === 0) {
               entry.outbound.push(new Uint8Array(source));
             } else {
               for (let offset = 0; offset < source.byteLength;
@@ -4564,7 +4637,7 @@ public final class BrowserWebSocketChannel extends AbstractChannel {
                   entry.pendingInboundHead++;
                   continue;
                 }
-                const byteLength = entry.eagler ? remaining : Math.min(maximumInboundSliceBytes, remaining);
+                const byteLength = entry.directWebSocket ? remaining : Math.min(maximumInboundSliceBytes, remaining);
                 const chunk = frame.bytes.subarray(frame.offset, frame.offset + byteLength);
                 frame.offset += byteLength;
                 entry.pendingInboundBytes = Math.max(0, entry.pendingInboundBytes - byteLength);
@@ -5430,15 +5503,15 @@ public final class BrowserWebSocketChannel extends AbstractChannel {
             """)
     private static native int aggregatePumpableInputState();
 
-    @JSBody(params = {"id", "host", "port", "warmupAttempt", "eaglerUrl"}, script = """
-            globalThis.__gaiusNettyBridge.open(id, host, port, warmupAttempt, eaglerUrl);
+    @JSBody(params = {"id", "host", "port", "warmupAttempt", "directWsUrl"}, script = """
+            globalThis.__gaiusNettyBridge.open(id, host, port, warmupAttempt, directWsUrl);
             """)
-    private static native void openSocket(int id, String host, int port, int warmupAttempt, String eaglerUrl);
+    private static native void openSocket(int id, String host, int port, int warmupAttempt, String directWsUrl);
 
     @JSBody(params = {"id"}, script = """
             const entry = globalThis.__gaiusNettyBridge.channels.get(id|0);
             const candidate = entry && entry.connected && entry.currentCandidate;
-            return candidate ? (entry.eagler ? 'eagler' : candidate.raw ? 'wsproxy'
+            return candidate ? (entry.directWebSocket ? 'websocket' : candidate.raw ? 'wsproxy'
                 : candidate.direct ? 'plugin' : 'relay') : null;
             """)
     private static native String selectedRemoteTransport(int id);
@@ -5448,10 +5521,54 @@ public final class BrowserWebSocketChannel extends AbstractChannel {
             """)
     private static native boolean sendSocket(int id, Int8Array data);
 
+    @JSBody(params = {"socketId", "srcAddr", "byteLen"}, script = """
+            const bridge = globalThis.__gaiusNettyBridge;
+            const linear = globalThis.__gaiusLinear;
+            if (!linear.i8.length) linear.refresh();
+            const start = srcAddr >>> 0;
+            const copy = linear.i8.slice(start, start + (byteLen | 0));
+            return !!bridge.send(socketId, copy);
+            """)
+    private static native boolean sendSocketLinearJs(int socketId, int srcAddr, int byteLen);
+
     @JSBody(params = {"id"}, script = """
             return globalThis.__gaiusNettyBridge.pollInbound(id);
             """)
     private static native Int8Array pollInbound(int id);
+
+    @JSBody(params = {"socketId", "destAddr", "capacity"}, script = """
+            const bridge = globalThis.__gaiusNettyBridge;
+            const data = bridge.pollInbound(socketId);
+            if (data === null || data === undefined) return -1;
+            const byteLen = data.byteLength | 0;
+            if (byteLen === 0) return 0;
+            if (byteLen > (capacity | 0)) {
+              bridge.__gaiusLinearInboundOverflow = data;
+              return -(byteLen + 2);
+            }
+            const linear = globalThis.__gaiusLinear;
+            if (!linear.u8.length) linear.refresh();
+            const view = data instanceof Uint8Array
+              ? data
+              : new Uint8Array(data.buffer, data.byteOffset || 0, byteLen);
+            linear.u8.set(view, destAddr >>> 0);
+            return byteLen;
+            """)
+    private static native int pollInboundLinearJs(int socketId, int destAddr, int capacity);
+
+    @JSBody(params = {"destAddr"}, script = """
+            const bridge = globalThis.__gaiusNettyBridge;
+            const data = bridge.__gaiusLinearInboundOverflow;
+            bridge.__gaiusLinearInboundOverflow = null;
+            if (!data) return;
+            const linear = globalThis.__gaiusLinear;
+            if (!linear.u8.length) linear.refresh();
+            const view = data instanceof Uint8Array
+              ? data
+              : new Uint8Array(data.buffer, data.byteOffset || 0, data.byteLength | 0);
+            linear.u8.set(view, destAddr >>> 0);
+            """)
+    private static native void takeInboundOverflowLinearJs(int destAddr);
 
     @JSBody(params = {"id"}, script = """
             return globalThis.__gaiusNettyBridge.pollError(id);
@@ -5480,6 +5597,14 @@ public final class BrowserWebSocketChannel extends AbstractChannel {
             """)
     private static native boolean hasPumpableInbound(int id);
 
+    private static int pendingDrainCount;
+    private static int pendingDrainSamples;
+    private static int pendingDrainLastDepth;
+    private static double pendingDrainMaxMillis = -1.0;
+    private static String pendingDrainMaxType;
+    private static boolean lastBridgePaused;
+    private static boolean batchFlushRegistered;
+
     /** Updates exact PacketProcessor queue depth and its independent transport pause state. */
     public static void recordDecodedPacketQueue(
             int depth,
@@ -5487,8 +5612,76 @@ public final class BrowserWebSocketChannel extends AbstractChannel {
             boolean processed,
             double handleMillis,
             String handleType) {
+        if (JsBatch.enabled()) {
+            if (processed && !paused && !lastBridgePaused && handleMillis < 50.0) {
+                pendingDrainCount++;
+                pendingDrainLastDepth = depth;
+                if (handleMillis >= 0.0) {
+                    pendingDrainSamples++;
+                    if (handleMillis > pendingDrainMaxMillis) {
+                        pendingDrainMaxMillis = handleMillis;
+                        pendingDrainMaxType = handleType;
+                    }
+                }
+                if (!batchFlushRegistered) {
+                    batchFlushRegistered = true;
+                    JsBatch.registerFrameFlush(BrowserWebSocketChannel::flushDecodedPacketQueueBatch);
+                }
+                return;
+            }
+            if (pendingDrainCount > 0) {
+                flushDecodedPacketQueueBatch();
+            }
+            lastBridgePaused = paused;
+        }
         recordDecodedPacketQueueJs(depth, paused, processed, handleMillis, handleType);
     }
+
+    public static void flushDecodedPacketQueueBatch() {
+        int count = pendingDrainCount;
+        if (count <= 0) {
+            return;
+        }
+        int depth = pendingDrainLastDepth;
+        int samples = pendingDrainSamples;
+        double maxMillis = pendingDrainMaxMillis;
+        String maxType = pendingDrainMaxType;
+        pendingDrainCount = 0;
+        pendingDrainSamples = 0;
+        pendingDrainLastDepth = 0;
+        pendingDrainMaxMillis = -1.0;
+        pendingDrainMaxType = null;
+        recordDecodedPacketQueueBatchJs(depth, count, samples, maxMillis, maxType);
+    }
+
+    @JSBody(params = {"depth", "count", "samples", "maxMillis", "maxType"}, script = """
+            const bridge = globalThis.__gaiusNettyBridge;
+            if (!bridge) return;
+            const stats = bridge.stats;
+            if (stats) {
+              const queueDepth = Math.max(0, Number(depth) || 0);
+              stats.decodedPacketQueue = queueDepth;
+              stats.maxDecodedPacketQueue = Math.max(stats.maxDecodedPacketQueue || 0, queueDepth);
+              stats.decodedPacketDrainSignals = (stats.decodedPacketDrainSignals || 0) + (count | 0);
+              if (samples > 0) {
+                stats.queuedPacketHandleSamples = (stats.queuedPacketHandleSamples || 0) + (samples | 0);
+                const elapsed = Number(maxMillis);
+                if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed > (stats.maxQueuedPacketHandleMillis || 0)) {
+                  stats.maxQueuedPacketHandleMillis = elapsed;
+                  stats.maxQueuedPacketHandleType = String(maxType || 'unknown');
+                }
+              }
+            }
+            if (typeof bridge.recordDecodedPacketQueue === 'function' && count <= 0) {
+              bridge.recordDecodedPacketQueue(depth, false, true, maxMillis, maxType);
+            }
+            """)
+    private static native void recordDecodedPacketQueueBatchJs(
+            int depth,
+            int count,
+            int samples,
+            double maxMillis,
+            String maxType);
 
     /** Retires decoder cumulation for a packet handled inline before PacketProcessor. */
     public static void recordInlineDecodedPacket() {
@@ -5517,12 +5710,16 @@ public final class BrowserWebSocketChannel extends AbstractChannel {
             """)
     private static native void recordInlineDecodedPacketJs();
 
+    private static double monotonicMillis() {
+        return JsBatch.enabled() ? HostClock.nowMillis() : monotonicMillisJs();
+    }
+
     @JSBody(script = """
             return typeof performance !== 'undefined' && performance.now
               ? performance.now()
               : Date.now();
             """)
-    private static native double monotonicMillis();
+    private static native double monotonicMillisJs();
 
     @JSBody(params = {"id", "bytes"}, script = """
             const bridge = globalThis.__gaiusNettyBridge;

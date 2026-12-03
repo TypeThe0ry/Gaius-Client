@@ -1,0 +1,163 @@
+gaius-source-patch 2
+base e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+result bf4483eb9c6c4e42256f73c148de8bdbf8f7dd654b022ac882f66d7888dce76c
+@@ 0 0
++package dev.gaius.tools.patches.render;
+@@ 1 0
++import dev.gaius.tools.PatchTargets;
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import org.objectweb.asm.ClassWriter;
++import org.objectweb.asm.Opcodes;
++import org.objectweb.asm.tree.*;
+=0 1
++/** The primitive extraction domain of the Minecraft263BrowserPatcher step. */
++public final class ExtractDrawPatches {
++    private static final String RENDERER = "net/minecraft/client/renderer/LevelRenderer";
++    private static final String DRAW = "net/minecraft/client/renderer/DynamicGpuData$IndexedDraw";
++    private static final String MESH = "net/minecraft/client/renderer/chunk/CompiledSectionMesh";
++    private static final String HELPER = "dev/gaius/browser/render/BrowserExtractDraws";
++    private static final String POOL = HELPER + "$Pool";
++    private static final String ENTRY = HELPER + "$Entry";
++    private static final String FIELD = "gaius$extractDrawPool";
++    private ExtractDrawPatches() { }
+=0 1
++    public static void apply(String jar, Path root) throws IOException {
++        ClassNode renderer = TerrainBatchPatches.readCurrent(jar, root, RENDERER);
++        MethodNode extract = find(renderer, "extractSectionDrawGroups");
++        MethodNode prepare = find(renderer, "prepareChunkRenders");
++        guard(extract, "005df75a1418753ef60802ce7bd37e50952bb594be28450f075af660120c4cd5");
++        guard(prepare, "4ca4776fda6794d56c3f3ec1958decc8b90ff0fe8e252bfa616e8472c0b3ff75");
++        guard(find(renderer, "prepareChunkRendersIndirect"),
++                "326393f85c6288523c94c36df315c2df1a577702f63674f38e52bbe733e4f9fd");
++        ClassNode storage = TerrainBatchPatches.readCurrent(jar, root,
++                "net/minecraft/client/renderer/DynamicGpuDataStorageMapped");
++        MethodNode upload = find(storage, "writeDataBatchedMultiple");
++        guard(upload, "122cb8c1cfe4285c71455c2c439e0d62346b9988447bcd66fbabdc1f64e9bdfb");
++        int retained = 0;
++        for (AbstractInsnNode instruction : upload.instructions.toArray()) {
++            if (instruction instanceof FieldInsnNode field && field.getOpcode() == Opcodes.PUTFIELD
++                    && field.name.equals("lastData")) {
++                upload.instructions.insertBefore(field, new MethodInsnNode(Opcodes.INVOKESTATIC,
++                        HELPER, "retained", "(Lnet/minecraft/client/renderer/DynamicGpuDataStorage$DynamicGpuData;)"
++                        + "Lnet/minecraft/client/renderer/DynamicGpuDataStorage$DynamicGpuData;", false));
++                retained++;
++            }
++        }
++        if (retained != 1) fail("mapped retained data");
++        renderer.fields.add(new FieldNode(Opcodes.ACC_PRIVATE, FIELD, "L" + POOL + ";", null, null));
++        // Lazily initialized so Unsafe fixtures and normal constructors follow the same path.
++        LabelNode ready = new LabelNode();
++        InsnList start = new InsnList();
++        start.add(new VarInsnNode(Opcodes.ALOAD, 0));
++        start.add(new FieldInsnNode(Opcodes.GETFIELD, RENDERER, FIELD, "L" + POOL + ";"));
++        start.add(new JumpInsnNode(Opcodes.IFNONNULL, ready));
++        start.add(new VarInsnNode(Opcodes.ALOAD, 0));
++        start.add(new TypeInsnNode(Opcodes.NEW, POOL));
++        start.add(new InsnNode(Opcodes.DUP));
++        start.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, POOL, "<init>", "()V", false));
++        start.add(new FieldInsnNode(Opcodes.PUTFIELD, RENDERER, FIELD, "L" + POOL + ";"));
++        start.add(ready);
++        start.add(new VarInsnNode(Opcodes.ALOAD, 0));
++        start.add(new FieldInsnNode(Opcodes.GETFIELD, RENDERER, FIELD, "L" + POOL + ";"));
++        start.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, POOL, "begin", "()V", false));
++        extract.instructions.insert(start);
++        int lists = 0, draws = 0;
++        for (AbstractInsnNode instruction : extract.instructions.toArray()) {
++            if (!(instruction instanceof TypeInsnNode allocation) || allocation.getOpcode() != Opcodes.NEW) continue;
++            if (allocation.desc.equals("java/util/ArrayList")) {
++                AbstractInsnNode dup = allocation.getNext(), init = dup.getNext();
++                if (dup.getOpcode() != Opcodes.DUP || !(init instanceof MethodInsnNode call)
++                        || !call.name.equals("<init>") || !call.desc.equals("()V")) fail("group list allocation");
++                InsnList replacement = new InsnList();
++                replacement.add(new VarInsnNode(Opcodes.ALOAD, 0));
++                replacement.add(new FieldInsnNode(Opcodes.GETFIELD, RENDERER, FIELD, "L" + POOL + ";"));
++                replacement.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, POOL, "next", "()Ljava/util/List;", false));
++                extract.instructions.insertBefore(allocation, replacement);
++                extract.instructions.remove(allocation); extract.instructions.remove(dup); extract.instructions.remove(init);
++                lists++;
++            } else if (allocation.desc.equals(DRAW)) {
++                AbstractInsnNode dup = allocation.getNext();
++                if (dup.getOpcode() != Opcodes.DUP) fail("draw DUP");
++                MethodInsnNode constructor = null;
++                for (AbstractInsnNode at = dup.getNext(); at != null; at = at.getNext()) {
++                    if (at instanceof MethodInsnNode call && call.owner.equals(DRAW) && call.name.equals("<init>")) {
++                        constructor = call; break;
++                    }
++                }
++                if (constructor == null || !constructor.desc.equals("(IIIII)V")) fail("draw constructor");
++                AbstractInsnNode add = constructor.getNext();
++                if (!(add instanceof MethodInsnNode call) || !call.owner.equals("java/util/List")
++                        || !call.name.equals("add") || !call.desc.equals("(Ljava/lang/Object;)Z")) fail("draw add");
++                InsnList identity = new InsnList();
++                identity.add(new VarInsnNode(Opcodes.ALOAD, 13)); // immutable compiled section version
++                identity.add(new VarInsnNode(Opcodes.ALOAD, 19)); // layer
++                identity.add(new VarInsnNode(Opcodes.ALOAD, 20)); // draw identity (translucent updates)
++                identity.add(new VarInsnNode(Opcodes.ALOAD, 21)); // allocation epoch via cached slice identity
++                extract.instructions.insertBefore(allocation, identity);
++                extract.instructions.remove(allocation); extract.instructions.remove(dup);
++                extract.instructions.set(constructor, new MethodInsnNode(Opcodes.INVOKESTATIC, HELPER, "append",
++                        "(Ljava/util/List;Lnet/minecraft/client/renderer/chunk/SectionMesh;"
++                        + "Lnet/minecraft/client/renderer/chunk/ChunkSectionLayer;"
++                        + "Lnet/minecraft/client/renderer/chunk/SectionMesh$SectionDraw;"
++                        + "Lnet/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSectionBufferSlice;IIIII)Z", false));
++                extract.instructions.remove(add);
++                draws++;
++            }
++        }
++        if (lists != 1 || draws != 1) fail("allocation count: lists=" + lists + " draws=" + draws);
++        int casts = 0, accessors = 0;
++        for (AbstractInsnNode instruction : prepare.instructions.toArray()) {
++            if (instruction instanceof TypeInsnNode cast && cast.getOpcode() == Opcodes.CHECKCAST && cast.desc.equals(DRAW)) {
++                prepare.instructions.set(cast, new TypeInsnNode(Opcodes.CHECKCAST, "java/lang/Object")); casts++;
++            } else if (instruction instanceof MethodInsnNode call && call.owner.equals(DRAW)) {
++                if (!call.desc.equals("()I")) fail("direct draw accessor");
++                prepare.instructions.set(call, new MethodInsnNode(Opcodes.INVOKESTATIC, HELPER, call.name,
++                        "(Ljava/lang/Object;)I", false)); accessors++;
++            }
++        }
++        if (casts != 1 || accessors != 4) fail("direct draw consumers: " + casts + "/" + accessors);
++        patchMesh(jar, root);
++        write(renderer, root);
++        write(storage, root);
++    }
+=0 1
++    private static void patchMesh(String jar, Path root) throws IOException {
++        ClassNode mesh = TerrainBatchPatches.readCurrent(jar, root, MESH);
++        mesh.interfaces.add(HELPER + "$CacheOwner");
++        mesh.fields.add(new FieldNode(Opcodes.ACC_PRIVATE, "gaius$extractEntry", "L" + ENTRY + ";", null, null));
++        MethodNode getter = new MethodNode(Opcodes.ACC_PUBLIC, "gaius$extractEntry", "()L" + ENTRY + ";", null, null);
++        LabelNode ready = new LabelNode();
++        getter.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
++        getter.instructions.add(new FieldInsnNode(Opcodes.GETFIELD, MESH, "gaius$extractEntry", "L" + ENTRY + ";"));
++        getter.instructions.add(new JumpInsnNode(Opcodes.IFNONNULL, ready));
++        getter.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
++        getter.instructions.add(new TypeInsnNode(Opcodes.NEW, ENTRY));
++        getter.instructions.add(new InsnNode(Opcodes.DUP));
++        getter.instructions.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, ENTRY, "<init>", "()V", false));
++        getter.instructions.add(new FieldInsnNode(Opcodes.PUTFIELD, MESH, "gaius$extractEntry", "L" + ENTRY + ";"));
++        getter.instructions.add(ready);
++        getter.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));
++        getter.instructions.add(new FieldInsnNode(Opcodes.GETFIELD, MESH, "gaius$extractEntry", "L" + ENTRY + ";"));
++        getter.instructions.add(new InsnNode(Opcodes.ARETURN));
++        mesh.methods.add(getter);
++        write(mesh, root);
++    }
++    private static MethodNode find(ClassNode node, String name) {
++        return node.methods.stream().filter(method -> method.name.equals(name)).findFirst().orElseThrow();
++    }
++    private static void guard(MethodNode method, String hash) {
++        String actual = PatchTargets.methodHash(method);
++        if (!actual.equals(hash)) fail(method.name + " hash changed: " + actual + " expected " + hash);
++    }
++    private static void fail(String message) { throw new IllegalStateException("primitive extract shape changed: " + message); }
++    private static void write(ClassNode node, Path root) throws IOException {
++        ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS) {
++            @Override protected String getCommonSuperClass(String a, String b) { return "java/lang/Object"; }
++        };
++        node.accept(writer);
++        Path file = root.resolve(node.name + ".class"); Files.createDirectories(file.getParent()); Files.write(file, writer.toByteArray());
++    }
++}
+=0 1

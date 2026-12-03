@@ -1,0 +1,10 @@
+gaius-source-patch 2
+base 0942c4e12d673820420ac465d9dae50e76c67a41580a7073420e222d5bd5e5fc
+result f651d42f85f4998f00369a9a3d2756fe266fae6528538278fca1a00930765ca7
+@@ 15 2
++         * Builds the pipeline synchronously (never suspends, D11), or returns {@code null} when it
++         * cannot be built on WebGPU; the reason goes to the device's debug messages.
+@@ 98 6
++        return device.fallbackFor(desc, reason[0] != null ? reason[0] : "no WGSL could be made",
++                desc.shaders() instanceof CoreShaderSource.Spirv);
+@@ 219 5

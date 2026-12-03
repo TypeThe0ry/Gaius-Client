@@ -1,0 +1,5 @@
+gaius-source-patch 2
+base b4a9767bf0133acac3c5bdaab13fc6765280658148012525162dd7b3453e87de
+result 8fade709e5d1ddcb1f07ed2295fcbc087cdb98366b34a663e8d77a71871137c8
+@@ 102 4
++        return (long) (BrowserSdlDom.nowMillis() * 1_000_000.0);

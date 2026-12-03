@@ -17,8 +17,8 @@
 //   not REQUIRED is restored (the files it wrote under the configured output root) and reported
 //   as PATCH_DISABLED, a failing REQUIRED body still fails (restored and recorded only in check
 //   mode), strict mode disables nothing, the run log records every outcome;
-//   check-build-log-skips.mjs (G4) accepts exactly the ids of port/tools/target-skips/wasmgc.txt
-//   in a wasmgc log and of port/tools/target-skips/js.txt in a js log, counts the new outcome
+//   check-build-log-skips.mjs (G4) accepts exactly the ids of port/tools/target-skips/wasmgc.policy
+//   in a wasmgc log and of port/tools/target-skips/js.policy in a js log, counts the new outcome
 //   lines, and those lists name exactly the ids whose spec leaves the target out (patchkit lint);
 // When port/tools/bringup/26.3.txt exists (or --bringup-list PATH is given), it also runs
 // MCP -> M262 -> M263 on a copy of the 26.3 jar in bring-up mode and checks that every skip is
@@ -396,7 +396,7 @@ try {
   for (const [file, text] of [
     ["port/tools/src/main/java/dev/gaius/tools/PatchRegistry.java", `Pattern.compile("${canonicalId}")`],
     ["port/scripts/version-profile.sh", `part[1] !~ /^${canonicalId}$/`],
-    ["port/scripts/check-build-log-skips.mjs", `!/^${canonicalId}$/.test(fields[0])`],
+    ["port/tools/patchkit/patchkit.mjs", `const PATCH_ID = /^${canonicalId}$/`],
     ["port/scripts/check-version-profile.mjs", `!/^${canonicalId}$/u.test(patchId)`],
   ]) {
     assert.ok((await readFile(join(repositoryRoot, file), "utf8")).includes(text),
@@ -407,7 +407,7 @@ try {
   await mkdir(join(idRoot, "port/tools/target-skips"), {recursive: true});
   await mkdir(join(idRoot, "port/scripts"), {recursive: true});
   // An empty js log skips nothing, so the js list of this root lists nothing.
-  await writeFile(join(idRoot, "port/tools/target-skips/js.txt"), "# no WebAssembly GC-only patches\n");
+  await writeFile(join(idRoot, "port/tools/target-skips/js.policy"), "# no WebAssembly GC-only patches\n");
   await scratchProfile(idRoot);
   await copyG4(idRoot);
   const emptyLog = join(work, "empty.log");
@@ -644,13 +644,13 @@ try {
   gateProfile.patchkitNotApplicable = {"Demo.unavailable": "No fixture seam",
     "Demo.wasmRoute": {targets: ["js"], reason: "The fixture keeps vanilla on js"}};
   await writeFile(profilePath, JSON.stringify(gateProfile));
-  await writeFile(join(targetRoot, "port/tools/target-skips/wasmgc.txt"), [
+  await writeFile(join(targetRoot, "port/tools/target-skips/wasmgc.policy"), [
     "# test list",
     "Demo.patchJs | * | JavaScript-only",
     "Demo.patch263 | " + RENDERPEARL_PROFILE.id + " | only " + RENDERPEARL_PROFILE.id + " has it",
     "",
   ].join("\n"));
-  await writeFile(join(targetRoot, "port/tools/target-skips/js.txt"), [
+  await writeFile(join(targetRoot, "port/tools/target-skips/js.policy"), [
     "# test list",
     "Demo.patchWasm | * | WebAssembly GC-only",
     "",
@@ -681,7 +681,7 @@ try {
   assert.equal(result.status, 0, "an id listed for " + RENDERPEARL_PROFILE.id + " only is not expected in a " + CANONICAL_PROFILE.id + " log: "
     + result.stdout + result.stderr);
   // Profile terms as in the PatchRegistry spec: ">=26.2" covers 26.2 and 26.3, not 1.21.11.
-  await writeFile(join(targetRoot, "port/tools/target-skips/wasmgc.txt"), [
+  await writeFile(join(targetRoot, "port/tools/target-skips/wasmgc.policy"), [
     "Demo.patchJs | * | JavaScript-only",
     "Demo.patch263 | " + RENDERPEARL_PROFILE.id + " | only " + RENDERPEARL_PROFILE.id + " has it",
     "Demo.patchModern | >=" + CANONICAL_PROFILE.id + " | " + CANONICAL_PROFILE.id + " and later",
@@ -700,7 +700,7 @@ try {
   result = await g4("wasm-terms-missing", wasmLines(["Demo.patchJs", "Demo.patch263"]));
   assert.equal(result.status, 1, "a >=" + CANONICAL_PROFILE.id + " id that a " + RENDERPEARL_PROFILE.id + " build ran must fail G4");
   assert.match(result.stdout, new RegExp(String.raw`lists Demo\.patchModern for ${profileIdPattern(RENDERPEARL_PROFILE)}, but the wasmgc build did not skip it`));
-  await writeFile(join(targetRoot, "port/tools/target-skips/wasmgc.txt"), [
+  await writeFile(join(targetRoot, "port/tools/target-skips/wasmgc.policy"), [
     "# test list",
     "Demo.patchJs | * | JavaScript-only",
     "Demo.patch263 | " + RENDERPEARL_PROFILE.id + " | only " + RENDERPEARL_PROFILE.id + " has it",
@@ -792,18 +792,18 @@ try {
   const covers263 = (terms) => terms === "*" || terms.split(",").some((term) =>
     term.startsWith(">=") ? compare263(term) <= 0
       : term.startsWith("<=") ? compare263(term) >= 0 : compare263(term) === 0);
-  const listIds = async (target) => (await readFile(join(repositoryRoot, `port/tools/target-skips/${target}.txt`), "utf8"))
+  const listIds = async (target) => (await readFile(join(repositoryRoot, `port/tools/target-skips/${target}.policy`), "utf8"))
     .split(/\r?\n/).map((line) => line.replace(/#.*$/, "").trim()).filter(Boolean)
     .map((line) => line.split("|").map((field) => field.trim()))
     .filter((fields) => covers263(fields[1])).map((fields) => fields[0]);
   const jsOnlyIds = await listIds("wasmgc");
   const wasmOnlyIds = await listIds("js");
-  await copyFile(join(repositoryRoot, "port/tools/target-skips/wasmgc.txt"),
-    join(targetRoot, "port/tools/target-skips/wasmgc.txt"));
+  await copyFile(join(repositoryRoot, "port/tools/target-skips/wasmgc.policy"),
+    join(targetRoot, "port/tools/target-skips/wasmgc.policy"));
   result = await g4("repository-list", wasmLines(jsOnlyIds));
   assert.equal(result.status, 0, "the repository list parses: " + result.stdout + result.stderr);
-  await copyFile(join(repositoryRoot, "port/tools/target-skips/js.txt"),
-    join(targetRoot, "port/tools/target-skips/js.txt"));
+  await copyFile(join(repositoryRoot, "port/tools/target-skips/js.policy"),
+    join(targetRoot, "port/tools/target-skips/js.policy"));
   result = await g4("repository-js-list", [
     ...wasmOnlyIds.map((id) => `PATCH_TARGET_SKIPPED ${id} target=js`),
     `PATCH_SUMMARY applied=3 dropped=0 bringupSkipped=0 targetSkipped=${wasmOnlyIds.length}`,
@@ -898,7 +898,7 @@ try {
       if (tool === "dev.gaius.tools.MinecraftChunkDrawTelemetryPatcher") {
         assert.match(result.out, new RegExp(String.raw`^CHUNK_DRAW_TELEMETRY_PATCH_OK profile=${profileIdPattern(RENDERPEARL_PROFILE)} `, "m"));
       } else {
-        // The js chain skips the WebAssembly GC-only patches (port/tools/target-skips/js.txt).
+        // The js chain skips the WebAssembly GC-only patches (port/tools/target-skips/js.policy).
         assert.match(result.out,
           /^PATCH_SUMMARY applied=\d+ dropped=\d+ bringupSkipped=\d+(?: targetSkipped=\d+)?$/m);
       }

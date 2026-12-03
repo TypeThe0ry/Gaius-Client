@@ -1,0 +1,62 @@
+gaius-source-patch 2
+base 098e7bfd3946fc47ea53afa875d014eba821f0b3a68b363f69166da6c4074969
+result c517e63154957e993dafdc42ab8879c8ca5c04bd87cd5d250983fbc813ee3226
+@@ 18 1
+@@ 25 1
+@@ 53 20
+=389 1
++     * Adds the vanilla-styled "Edit Profile" button (BrowserProfileScreen) to the modern (26.2
++     * and 26.3) title screen and lets its tick open the editor once on first launch. Both
++     * profiles have one RETURN in {@code init()V}, a {@code tick()V} and the
++     * {@code extractRenderState} GUI that selects these hooks.
+=393 1
+=389 1
++     * Adds the "Relays" button (BrowserRelaysScreen) to the top-right corner of the vanilla
++     * multiplayer screen, like the title screen's Edit Profile button. Every supported profile
++     * (1.21.11, 26.2, 26.3) has the class with one RETURN in {@code init()V}; a client without
++     * it is left unchanged.
+=393 1
+@@ 74 1
++        String owner = "net/minecraft/client/gui/screens/multiplayer/JoinMultiplayerScreen";
+@@ 107 2
+@@ 115 25
++        init.maxStack = Math.max(init.maxStack, 3);
+@@ 141 62
++        System.out.println("Added the Relays button to JoinMultiplayerScreen");
+@@ 690 3
++        MethodNode connect = find(node, "connect",
++                "(Ljava/net/InetSocketAddress;Lnet/minecraft/server/network/EventLoopGroupHolder;"
++                        + "Lnet/minecraft/network/Connection;)Lio/netty/channel/ChannelFuture;");
+@@ 748 3
+=608 2
+=698 1
+=852 2
+=263 1
+@@ 752 11
++        replace(connect, code, 4, 3);
+@@ 869 52
+@@ 1381 5
++    public static void patchConnectScreenBrowserRecovery(String jar, Path output)
+@@ 1387 30
++        ClassNode node = read(jar, "net/minecraft/client/gui/screens/ConnectScreen.class");
++        MethodNode startConnecting = find(
+=1099 1
++                "startConnecting",
++                "(Lnet/minecraft/client/gui/screens/Screen;Lnet/minecraft/client/Minecraft;"
++                        + "Lnet/minecraft/client/multiplayer/resolver/ServerAddress;"
++                        + "Lnet/minecraft/client/multiplayer/ServerData;Z"
++                        + "Lnet/minecraft/client/multiplayer/TransferState;)V");
++        if (startConnecting == null) {
++            throw new IOException("ConnectScreen browser recovery entry point was not found");
+=78 1
+@@ 1419 2
++        beginAttempt.add(new MethodInsnNode(
+=259 1
+=1336 1
++                "beginConnection",
++                "(Lnet/minecraft/client/multiplayer/ServerData;)V",
+=263 1
+@@ 1422 67
++        startConnecting.maxStack = Math.max(startConnecting.maxStack, 1);
+=140 1
+@@ 1959 244

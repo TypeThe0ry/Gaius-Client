@@ -72,6 +72,8 @@ function makeInstance(desc, worker, log) {
   };
   const kernels = {
     echo,
+    load_generator: echo,
+    load_features: echo,
     spin(ptr, length) {
       const bytes = input(ptr, length);
       log.order.push("spin");
@@ -541,6 +543,38 @@ test("telemetry reports queue, in-flight, totals and per-kind latency", async ()
   assert.ok(stats.kinds.echo.maxMs >= stats.kinds.echo.meanMs && stats.kinds.echo.meanMs > 0);
   assert.ok(stats.kinds.spin.meanExecMs >= 2, "worker-side execution time is reported");
   assert.equal(stats.workers.reduce((sum, worker) => sum + worker.completed, 0), 7);
+});
+
+test("primers retain each load kind and generator slot through worker replacement", async () => {
+  const env = createEnv();
+  const pool = await env.create({size: 2, maxPrimersPerKernel: 4, maxPrimerBytes: 160}, {kernels: ["echo", "load_generator", "load_features"]});
+  const payload = (key) => {
+    const buffer = new ArrayBuffer(40);
+    const view = new DataView(buffer);
+    view.setUint32(0, 0x424a4b47, true);
+    view.setUint32(16, key, true);
+    return buffer;
+  };
+  try {
+    for (const kind of ["load_generator", "load_features"]) for (const key of [7, 8]) {
+      assert.equal(pool.setPrimer({kind, payload: payload(key), version: 2}), true);
+    }
+    assert.equal(pool.primers.size, 4);
+    assert.equal(pool.setPrimer({kind: "load_features", payload: payload(7), version: 3}), true);
+    assert.equal(pool.primers.size, 4);
+    assert.equal(pool.setPrimer({kind: "load_features", payload: payload(9)}), false);
+    const oversized = new ArrayBuffer(200);
+    new Uint8Array(oversized).set(new Uint8Array(payload(7)));
+    assert.equal(pool.setPrimer({kind: "load_features", payload: oversized, version: 4}), false);
+    assert.equal(pool.setPrimer({kind: "load_features", payload: payload(7), version: 1}), false);
+    await waitFor(() => env.log.posts.filter((p) => p.data.kind === "load_features").length === 4, "initial primers");
+    await Promise.all([pool.submit("echo", u32(11)), pool.submit("echo", u32(12))]);
+    for (const slot of pool.slots.slice()) pool.crash(slot, {code: "worker-crashed", message: "primer lifecycle"});
+    await waitFor(() => env.log.posts.filter((p) => p.data.kind === "load_features").length === 8, "replacement primers");
+    assert.equal(readU32(await pool.submit("echo", u32(13))), 13);
+    assert.equal(pool.setPrimer(null), true);
+    assert.equal(pool.primers.size, 0);
+  } finally { pool.terminate(); }
 });
 
 test("terminate rejects every pending job and releases workers and the blob url", async () => {

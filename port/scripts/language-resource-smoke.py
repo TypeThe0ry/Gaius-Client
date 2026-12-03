@@ -102,6 +102,7 @@ def check_pack(path: Path) -> None:
     index_size = struct.unpack_from("<I", data, 8)[0]
     index = json.loads(data[12:12 + index_size])
     required = {
+        "pack.mcmeta",
         *(f"assets/minecraft/lang/{locale}.json" for locale in LOCALES),
         *(f"assets/gaius/lang/{locale}.json" for locale in LOCALES),
         "assets/minecraft/font/include/unifont.json",
@@ -110,7 +111,19 @@ def check_pack(path: Path) -> None:
     missing = required - set(index)
     if missing:
         raise AssertionError(f"{path} is missing required language/font resources: {sorted(missing)}")
-    print(f"Asset pack OK: {path} ({len(index)} resources)")
+    # LanguageManager extracts the selectable languages from the vanilla pack
+    # metadata; without pack.mcmeta it only ever loads en_us, even when
+    # options.txt contains lang:zh_cn.
+    meta_offset, meta_length = index["pack.mcmeta"]
+    payload_offset = 12 + index_size
+    metadata = json.loads(data[payload_offset + meta_offset:payload_offset + meta_offset + meta_length])
+    languages = set(metadata.get("language") or {})
+    expected = set(LOCALES)
+    if languages != expected:
+        raise AssertionError(
+            f"{path} pack.mcmeta languages mismatch: missing={sorted(expected - languages)}, "
+            f"extra={sorted(languages - expected)}")
+    print(f"Asset pack OK: {path} ({len(index)} resources, {len(languages)} languages)")
 
 
 def main() -> int:

@@ -69,6 +69,37 @@ public final class TelemetryPatches {
             }
         }
         writeComputeFrames(node, outputRoot.resolve(owner + ".class"));
+        patchChunkStepOrderRecorder(jar, outputRoot);
+    }
+
+    /**
+     * Same-order experiment: ChunkStep.apply (the one place every status of every chunk passes, FEATURES
+     * and FULL included) reports its chunk and target status to BrowserGenOrder.statusBegin, a ring the
+     * harness reads from the Worker. Opt-in like the trace above; ChunkStep is patched nowhere else.
+     */
+    private static void patchChunkStepOrderRecorder(String jar, Path outputRoot) throws IOException {
+        String owner = "net/minecraft/world/level/chunk/status/ChunkStep";
+        ClassNode node = read(jar, owner + ".class");
+        MethodNode apply = find(node, "apply", "(Lnet/minecraft/world/level/chunk/status/WorldGenContext;"
+                + "Lnet/minecraft/util/StaticCache2D;Lnet/minecraft/world/level/chunk/ChunkAccess;)"
+                + "Ljava/util/concurrent/CompletableFuture;");
+        String chunk = "net/minecraft/world/level/chunk/ChunkAccess";
+        String status = "net/minecraft/world/level/chunk/status/ChunkStatus";
+        InsnList code = new InsnList();
+        for (String axis : new String[] {"x", "z"}) {
+            code.add(new VarInsnNode(Opcodes.ALOAD, 3));
+            code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, chunk, "getPos",
+                    "()Lnet/minecraft/world/level/ChunkPos;", false));
+            code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "net/minecraft/world/level/ChunkPos", axis, "()I", false));
+        }
+        code.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        code.add(new FieldInsnNode(Opcodes.GETFIELD, owner, "targetStatus", "L" + status + ";"));
+        code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, status, "getName", "()Ljava/lang/String;", false));
+        code.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "dev/gaius/browser/BrowserGenOrder", "statusBegin",
+                "(IILjava/lang/String;)V", false));
+        apply.instructions.insert(code);
+        apply.maxStack = Math.max(apply.maxStack, 4);
+        writeComputeFrames(node, outputRoot.resolve(owner + ".class"));
     }
 
     /** Logs and bounds the 26.3 section builder pool at the vanilla allocation seam. */

@@ -1,0 +1,30 @@
+gaius-source-patch 2
+base 3fc3391b2d6985977e1fbde1606fa8f4882cf0ce18fc3fd7371bb718975b56ba
+result 90d7a2b1d513cac3494636c4ec5e749af3bccd6b4caf84cbaf68bab3da227657
+@@ 19 1
++ * returns. The client realm refreshes a frame timestamp after each animation-frame wait, while
++ * a realm without frame boundaries (the integrated-server Worker) reads the live clock. Code
++ * whose deadline or interval must advance within an activation uses {@link #exactNanoTime()}.
++ * {@code TeaVMClasslibPatcher} routes TeaVM's WebAssembly GC {@code System.nanoTime()} here.
+@@ 26 0
++    private static double frameMillis = Double.NaN;
+=1 1
+@@ 43 1
++    /** Refreshes the client clock at the start of a rendered frame. */
++    public static void refreshFrameClock() {
++        frameMillis = nowMillis();
+=27 1
+=1 1
++    /** The latest frame timestamp, falling back to a live clock before the first frame. */
++    public static double frameMillis() {
++        double value = frameMillis;
++        return Double.isNaN(value) ? nowMillis() : value;
+=27 1
+=1 1
++    /** Cached frame time used by ordinary {@code System.nanoTime()} reads. */
+@@ 45 0
++        return (long) (frameMillis() * 1_000_000.0);
+=27 1
+=1 1
++    /** Live clock for deadlines, work budgets and intervals that need to advance mid-frame. */
++    public static long exactNanoTime() {

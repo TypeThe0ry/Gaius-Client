@@ -1,0 +1,17 @@
+# PatchRegistry ID | profiles | target-specific reason
+Minecraft262BrowserPatcher.patchTerrainSectionUniformBlock | >=26.2 | WebAssembly GC-only patch.
+MinecraftClientPatcher.patchMinecraftRunFrameBoundary | * | WebAssembly GC-only patch.
+MinecraftClientPatcher.patchTickPacketParity | * | WebAssembly GC-only patch.
+Minecraft12111BrowserPatcher.patchInitRendererDeviceFactory | 1.21.11 | WebAssembly GC-only patch.
+Minecraft12111BrowserPatcher.patchLineWidthVertexFormatAlignment | 1.21.11 | WebAssembly GC-only patch.
+MinecraftClientPatcher.patchSectionBufferBuilderPoolTelemetry | >=26.2 | WebAssembly GC-only patch.
+MinecraftClientPatcher.patchClimateRTreeBrowserFlatIndex | * | WebAssembly GC-only patch.
+MinecraftClientPatcher.patchSingleplayerHostCompression | * | WebAssembly GC-only patch.
+MinecraftClientPatcher.patchTagKeyBrowserHashCodeCache | * | WebAssembly GC-only patch.
+MinecraftClientPatcher.patchWorldGenRegionBrowserCachedHeight | * | WebAssembly GC-only patch.
+MinecraftClientPatcher.patchWorldGenRegionBrowserLastChunk | * | WebAssembly GC-only patch.
+MinecraftClientPatcher.patchMultiNoiseBiomeSourceBrowserCachedParameters | * | WebAssembly GC-only patch.
+MinecraftClientPatcher.patchMipmapGeneratorAtlasPrebake | * | WebAssembly GC-only patch.
+MinecraftClientPatcher.patchStitcherAtlasPrebake | * | WebAssembly GC-only patch.
+MinecraftServerWorkerPatcher.worldLoaderCache | * | WebAssembly GC-only patch.
+MinecraftServerWorkerPatcher.lightWakePatches | * | WebAssembly GC-only patch.

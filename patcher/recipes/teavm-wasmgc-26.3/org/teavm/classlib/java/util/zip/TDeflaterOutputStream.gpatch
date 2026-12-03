@@ -1,0 +1,11 @@
+gaius-source-patch 2
+base e83604a6202a07e66112526ab4b94b1255564bb2cb383b549cd160b30d63f859
+result b1a717784a9587791b6003b6cfed5dfb78d66bbe12703a143e3ed5537153008f
+@@ 14 0
+=2 1
++ *  Modified for Gaius: Included compressed output in the browser class-library override.
+@@ 93 1
+@@ 95 0
++            if (nbytes == 0) {
+~67 16
+=74 1

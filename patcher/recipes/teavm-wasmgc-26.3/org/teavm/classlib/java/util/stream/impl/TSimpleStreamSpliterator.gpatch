@@ -1,0 +1,29 @@
+gaius-source-patch 2
+base e80c02a4782a3d804f3046bbb968606d54bc8976dd5940615104f23bf694629d
+result a6769037e6decee9f2e08ffdad3e622add6500a16a2a58766bf422ea1dbec340
+@@ 1 1
++ *  Copyright Alexey Andreev (TeaVM).
+@@ 14 0
+=2 1
++ *  Modified for Gaius: Corrected tryAdvance to report only delivered elements.
+@@ 15 0
+=16 1
+@@ 20 0
++/**
++ * TeaVM 0.15's spliterator of a stream (Stream.spliterator()), with tryAdvance() returning whether
++ * it passed an element to the action. TeaVM returned true also from the call that found the stream
++ * exhausted, without calling the action. An iterator over the spliterator (Spliterators.iterator,
++ * TSpliteratorsModernSupport) then returned the previous element a second time: Guava's
++ * Streams.mapWithIndex takes that path for every non-SUBSIZED stream, and vanilla's
++ * TagValueInput.ListWrapper.stream() uses it for every list read from NBT, so the last entity of
++ * each list (EntityType.loadEntitiesRecursive: proto-chunk promotion and entity chunk loads) was
++ * loaded twice.
+=14 1
+@@ 31 8
++        while (stream.next(x -> {
+~33 12
+~34 12
++        })) {
++            // next() returns false once the stream is exhausted
+@@ 55 1
++        return foundItems;

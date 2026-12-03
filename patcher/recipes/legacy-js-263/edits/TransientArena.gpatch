@@ -1,0 +1,5 @@
+gaius-source-patch 2
+base 37c79ec1525d814e9981e532ce8f8d3051ad54da14fc0c106e8fb694154ef9e7
+result cc953059469c53c79060fa3c15a351953f1211e00f13b3729b2aac958c625afb
+@@ 282 1
++                WebGpuGlue.upload(block.buffer.handle, start, window(block, start, end - start));

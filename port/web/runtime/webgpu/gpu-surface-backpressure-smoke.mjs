@@ -447,4 +447,53 @@ for (const hz of [30, 60, 144]) {
   }
 }
 
-console.log("WebGPU surface backpressure smoke passed: bounded gate, rejection, teardown release, non-surface submit, gate telemetry, cap override, rolling mode");
+// sgrefreshDefault switch precedence, zero-state OFF path, and uncapped vs slow-GPU protection.
+{
+  const readJson = (rel) => JSON.parse(readFileSync(new URL(rel, import.meta.url), "utf8"));
+  assert.equal(readJson("../../../versions/26.3.json").sgrefreshDefault, true, "26.3 enables sgrefreshDefault");
+  assert.notEqual(readJson("../../../versions/26.2.json").sgrefreshDefault, true, "26.2 keeps sgrefreshDefault off");
+  assert.notEqual(readJson("../../../versions/1.21.11.json").sgrefreshDefault, true, "1.21.11 keeps sgrefreshDefault off");
+
+  const probe = (globals) => {
+    const context = vm.createContext({console, performance, Promise, Uint8Array, Date, Float64Array, URLSearchParams, ...globals});
+    const probeSource = source.replace(
+      "  root.GaiusWebGpu = G;\n",
+      "  G.__testSgRefreshEnabled = surfaceRefreshRobustEnabled;\n" +
+      "  G.__testSgRefreshState = surfaceRefreshRobust;\n" +
+      "  root.GaiusWebGpu = G;\n"
+    );
+    vm.runInContext(probeSource, context, {filename: "gpu-glue.js"});
+    return context.GaiusWebGpu;
+  };
+
+  const cases = [
+    [{__gaiusSgRefreshDefault: true, location: {search: ""}}, true],
+    [{__gaiusSgRefreshDefault: true, location: {search: "?sgrefresh=0"}}, false],
+    [{__gaiusSgRefreshDefault: true, location: {search: "?sgrefresh=false"}}, false],
+    [{__gaiusSgRefreshDefault: true, location: {search: "?sgrefresh=off"}}, false],
+    [{__gaiusSgRefreshDefault: true, location: {search: "?sgrefresh=1"}}, true],
+    [{__gaiusSgRefreshDefault: true, location: {search: "?sgrefresh=1&sgrefresh=0"}}, false],
+    [{__gaiusSgRefreshDefault: true, location: {search: "?sgrefresh=0&sgrefresh=1"}}, true],
+    [{__gaiusSgRefreshDefault: false, location: {search: ""}}, false],
+    [{__gaiusSgRefreshDefault: false, location: {search: "?sgrefresh=1"}}, true],
+    [{__gaiusSgRefreshDefault: false, location: {search: "?sgrefresh=true"}}, true],
+    [{__gaiusSgRefreshDefault: false, location: {search: "?sgrefresh=on"}}, true],
+    [{__gaiusSgRefreshDefault: false, location: {search: "?sgrefresh=0"}}, false],
+    [{location: {search: ""}}, false],
+    [{__gaiusSgRefreshDefault: true, __gaiusSgRefresh: false, location: {search: "?sgrefresh=1"}}, false],
+    [{__gaiusSgRefreshDefault: false, __gaiusSgRefresh: true, location: {search: "?sgrefresh=0"}}, true],
+    [{__gaiusSgRefreshDefault: true, __gaiusSwitches: {sgrefresh: false}, location: {search: ""}}, false],
+    [{__gaiusSgRefreshDefault: false, __gaiusSwitches: {sgrefresh: true}, location: {search: ""}}, true],
+  ];
+  for (const [globals, expected] of cases) {
+    const g = probe(globals);
+    assert.equal(g.__testSgRefreshEnabled, expected, JSON.stringify(globals));
+    if (expected) {
+      assert.ok(g.__testSgRefreshState && g.__testSgRefreshState.recent instanceof Uint8Array && g.__testSgRefreshState.recent.length === 64);
+    } else {
+      assert.equal(g.__testSgRefreshState, null, "OFF path must allocate zero extra state");
+    }
+  }
+}
+
+console.log("WebGPU surface backpressure smoke passed: bounded gate, rejection, teardown release, non-surface submit, gate telemetry, cap override, rolling mode, sgrefresh defaults");

@@ -9,7 +9,10 @@ use gaius_worldgen::ir::example::overworld;
 
 fn main() {
     let dir = std::env::args().nth(1).expect("usage: example_ir <out-dir>");
-    let seed = std::env::args().nth(2).map(|s| s.parse::<i64>().expect("seed")).unwrap_or(1234);
+    let seed = std::env::args()
+        .nth(2)
+        .map(|s| s.parse::<i64>().expect("seed"))
+        .unwrap_or(1234);
     std::fs::create_dir_all(&dir).expect("output directory");
     for (profile, semantics) in profiles() {
         let path = std::path::Path::new(&dir).join(format!("{profile}.gwir"));

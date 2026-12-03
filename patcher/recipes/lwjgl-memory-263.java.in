@@ -1,0 +1,310 @@
+/*
+ * Copyright (c) LWJGL contributors (string encoder)
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * The encodeUTF8 loop is generated locally from LWJGL MemoryUtil (BSD-3-Clause).
+ * Gaius supplies the BrowserMemory bridge, allocation and range checks.
+ */
+
+package org.lwjgl.system;
+
+import java.nio.Buffer;
+import java.nio.BufferOverflowException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.CharBuffer;
+import java.nio.DoubleBuffer;
+import java.nio.FloatBuffer;
+import java.nio.IntBuffer;
+import java.nio.LongBuffer;
+import java.nio.ShortBuffer;
+import java.nio.charset.StandardCharsets;
+
+/**
+ * Browser implementation of the 26.3 LWJGL memory ABI.
+ *
+ * <p>The overlay patcher binds the {@code MemoryUtil} singleton to this
+ * instance. Both the JS and WasmGC targets use the same backend with their
+ * respective implementations of {@link BrowserMemory}.</p>
+ *
+ * <p>Buffer offsets, typed loads and stores are expressed in virtual
+ * addresses. The char and unaligned overloads use the same storage and
+ * range rules as their aligned counterparts.</p>
+ *
+ * <p>The recipe expands the repetitive ABI overloads in declaration order.
+ * The string encoder loop comes from the user's locked LWJGL JAR. Keep the
+ * generated statement layout stable to reproduce the release line-number
+ * tables as well as the instructions.</p>
+ */
+public final class BrowserMemoryBackend implements MemoryBackend {
+    public static final BrowserMemoryBackend INSTANCE = new BrowserMemoryBackend();
+
+    private static final boolean LITTLE_ENDIAN =
+            ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
+    private static final Class<?> BYTE_BUFFER = BrowserMemory.bufferClass(0);
+    private static final Class<?> SHORT_BUFFER = BrowserMemory.bufferClass(1);
+    private static final Class<?> CHAR_BUFFER = BrowserMemory.bufferClass(2);
+    private static final Class<?> INT_BUFFER = BrowserMemory.bufferClass(3);
+    private static final Class<?> LONG_BUFFER = BrowserMemory.bufferClass(4);
+    private static final Class<?> FLOAT_BUFFER = BrowserMemory.bufferClass(5);
+    private static final Class<?> DOUBLE_BUFFER = BrowserMemory.bufferClass(6);
+
+    private BrowserMemoryBackend() {
+    }
+
+    // Scalar reads.
+
+@SCALAR_READS_TO_LONG@
+
+    /** Reads a native-order long from {@code array[offset..offset + 8)}. */
+    @Override
+    public long getLong(byte[] array, long offset) {
+        if (offset < 0L || offset > array.length - 8L) {
+            throw new ArrayIndexOutOfBoundsException(
+                    "Invalid long read at " + offset + " of byte[" + array.length + "]");
+        }
+        int index = (int) offset;
+        long value = 0L;
+        if (LITTLE_ENDIAN) {
+            for (int shift = 7; shift >= 0; shift--) {
+                value = (value << 8) | (array[index + shift] & 0xffL);
+            }
+        } else {
+            for (int shift = 0; shift < 8; shift++) {
+                value = (value << 8) | (array[index + shift] & 0xffL);
+            }
+        }
+        return value;
+    }
+
+@SCALAR_READS_AFTER_LONG@
+
+    // Scalar writes.
+
+@SCALAR_WRITES@
+
+    // Buffer addresses.
+
+@ADDRESSES@
+
+    // Buffer views over virtual memory.
+
+@VIEWS@
+
+    // Bulk memory.
+
+    @Override
+    public void memset(long address, int value, long bytes) {
+        BrowserMemory.set(address, value, bytes);
+    }
+
+    /** Source first, like LWJGL's backends (libc memcpy is destination first). */
+    @Override
+    public void memcpy(long source, long destination, long bytes) {
+        BrowserMemory.copy(source, destination, bytes);
+    }
+
+    // Array to memory: memcpy(array, destination, first element, element count).
+
+@ARRAY_WRITES@
+
+    // Memory to array: memcpy(source, array, first element, element count).
+
+@ARRAY_READS@
+
+    // Strings.  The length-less getString* defaults measure the string with
+    // MemoryUtil.strlenNT1Checked/strlenNT2Checked, which LwjglMemoryPatcher
+    // delegates to BrowserMemory's byte-wise scan.
+
+    @Override
+    public String getStringASCII(long address, int length) {
+        return length == 0 ? "" : BrowserMemory.decodeAscii(address, length);
+    }
+
+    @Override
+    public String getStringUTF8(long address, int length) {
+        return BrowserMemory.decodeUtf8(address, length);
+    }
+
+    /** {@code length} counts UTF-16 code units. */
+    @Override
+    public String getStringUTF16(long address, int length) {
+        if (length == 0) {
+            return "";
+        }
+        checkMemoryRange(address, length, 1);
+        char[] chars = new char[length];
+        for (int index = 0; index < length; index++) {
+            chars[index] = (char) BrowserMemory.getShort(address + ((long) index << 1));
+        }
+        return new String(chars, 0, length);
+    }
+
+    @Override
+    public void putStringASCII(String text, boolean nullTerminated, long target) {
+        writeBytes(target, encodeASCII(text, nullTerminated));
+    }
+
+    @Override
+    public void putStringASCII(CharSequence text, boolean nullTerminated, long target) {
+        writeBytes(target, encodeASCII(text, nullTerminated));
+    }
+
+    /**
+     * Encodes into memory taken from {@code allocator}, which for
+     * {@code MemoryStack.UTF8} is the stack itself: the string then lives in
+     * the current stack frame and is released by {@code pop()}.
+     */
+    @Override
+    public ByteBuffer allocateUTF8(
+            String text, boolean nullTerminated, MemoryUtil.MemoryAllocator allocator) {
+        byte[] encoded = text.getBytes(StandardCharsets.UTF_8);
+        int length = terminatedLength(encoded.length, nullTerminated);
+        long address = allocator.malloc(length);
+        if (address == 0L) {
+            throw new OutOfMemoryError(
+                    "Browser UTF-8 allocation of " + length + " bytes failed");
+        }
+        writeBytes(address, encoded, 0, encoded.length);
+        if (nullTerminated) {
+            BrowserMemory.putByte(address + encoded.length, (byte) 0);
+        }
+        return wrapBufferByte(address, length);
+    }
+
+    /** Writes the same bytes that {@code MemoryUtil.memLengthUTF8} counts. */
+    @Override
+    public void putStringUTF8(CharSequence text, boolean nullTerminated, long target) {
+        writeBytes(target, encodeUTF8(text, nullTerminated));
+    }
+
+    @Override
+    public int putStringUTF8(String text, boolean nullTerminated, long target, int maxLength) {
+        byte[] encoded = text.getBytes(StandardCharsets.UTF_8);
+        int length = terminatedLength(encoded.length, nullTerminated);
+        if (maxLength < length) {
+            throw new BufferOverflowException();
+        }
+        writeBytes(target, encoded, 0, encoded.length);
+        if (nullTerminated) {
+            BrowserMemory.putByte(target + encoded.length, (byte) 0);
+        }
+        return length;
+    }
+
+    @Override
+    public void putStringUTF16(String text, boolean nullTerminated, long target) {
+        putUTF16(text, nullTerminated, target);
+    }
+
+    @Override
+    public void putStringUTF16(CharSequence text, boolean nullTerminated, long target) {
+        putUTF16(text, nullTerminated, target);
+    }
+
+    private static void putUTF16(CharSequence text, boolean nullTerminated, long target) {
+        int length = text.length();
+        checkMemoryRange(target, terminatedLength(length, nullTerminated), 1);
+        for (int index = 0; index < length; index++) {
+            BrowserMemory.putShort(target + ((long) index << 1), (short) text.charAt(index));
+        }
+        if (nullTerminated) {
+            BrowserMemory.putShort(target + ((long) length << 1), (short) 0);
+        }
+    }
+
+    private static byte[] encodeASCII(CharSequence text, boolean nullTerminated) {
+        int length = text.length();
+        byte[] encoded = new byte[terminatedLength(length, nullTerminated)];
+        for (int index = 0; index < length; index++) {
+            encoded[index] = (byte) text.charAt(index);
+        }
+        return encoded;
+    }
+
+    // Adapt the locked MemoryUtil encoder to a checked browser byte array.
+    private static byte[] encodeUTF8(CharSequence text, boolean nullTerminated) {
+@LOCAL_ENCODER@
+    }
+
+    /** Code units including the optional terminator. */
+    private static int terminatedLength(int length, boolean nullTerminated) {
+        int units = nullTerminated ? length + 1 : length;
+        if (units < 0) {
+            throw new BufferOverflowException();
+        }
+        return units;
+    }
+
+    private static void writeBytes(long target, byte[] source) {
+        writeBytes(target, source, 0, source.length);
+    }
+
+    /**
+     * Copies into virtual memory, straight into the region's backing array
+     * when it has one (every region BrowserMemory allocates itself does).
+     */
+    private static void writeBytes(long target, byte[] source, int index, int length) {
+        if (length == 0) {
+            return;
+        }
+        checkMemoryRange(target, length, 0);
+        byte[] data = backingArray(target);
+        if (data != null) {
+            System.arraycopy(source, index, data, BrowserMemory.dataOffset(target), length);
+            return;
+        }
+        for (int offset = 0; offset < length; offset++) {
+            BrowserMemory.putByte(target + offset, source[index + offset]);
+        }
+    }
+
+    private static void readBytes(long source, byte[] target, int index, int length) {
+        if (length == 0) {
+            return;
+        }
+        checkMemoryRange(source, length, 0);
+        byte[] data = backingArray(source);
+        if (data != null) {
+            System.arraycopy(data, BrowserMemory.dataOffset(source), target, index, length);
+            return;
+        }
+        for (int offset = 0; offset < length; offset++) {
+            target[index + offset] = BrowserMemory.getByte(source + offset);
+        }
+    }
+
+    private static byte[] backingArray(long address) {
+        try {
+            return BrowserMemory.data(address);
+        } catch (IllegalStateException notArrayBacked) {
+            return null;
+        }
+    }
+
+    private static void checkArrayRange(int arrayLength, int index, int length) {
+        if (index < 0 || length < 0 || index > arrayLength - length) {
+            throw new ArrayIndexOutOfBoundsException(
+                    "Invalid array range " + index + "+" + length + " of " + arrayLength);
+        }
+    }
+
+    /**
+     * Fails before any byte is written when {@code count << shift} bytes at
+     * {@code address} leave the virtual region: reading the last byte
+     * resolves the region and checks its bounds.
+     */
+    private static void checkMemoryRange(long address, int count, int shift) {
+        if (count <= 0) {
+            return;
+        }
+        long bytes = (long) count << shift;
+        // Keep the last byte in the same region id (the low 32 address bits
+        // are the offset, and regions never exceed Integer.MAX_VALUE bytes).
+        if ((address & 0xffff_ffffL) + bytes - 1L > Integer.MAX_VALUE) {
+            throw new IndexOutOfBoundsException("Invalid virtual memory range");
+        }
+        BrowserMemory.getByte(address);
+        BrowserMemory.getByte(address + bytes - 1L);
+    }
+}

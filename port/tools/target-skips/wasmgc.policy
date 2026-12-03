@@ -1,0 +1,24 @@
+# PatchRegistry ID | profiles | target-specific reason
+MinecraftClientPatcher.patchBlockPosBrowserPackedCoordinates | * | JavaScript-only patch.
+MinecraftClientPatcher.patchAquiferBrowserNearestCenters | * | JavaScript-only patch.
+MinecraftClientPatcher.patchClimateRTreeNodeBrowserDoubleDistance | * | JavaScript-only patch.
+MinecraftClientPatcher.patchFriendlyByteBufBrowserLongArray | * | JavaScript-only patch.
+MinecraftClientPatcher.patchSimpleBitStorageBrowserUnpack | * | JavaScript-only patch.
+MinecraftClientPatcher.patchHeightmapBrowserStorage | * | JavaScript-only patch.
+MinecraftClientPatcher.patchBufferBuilderBrowserFastVertex | * | JavaScript-only patch.
+MinecraftClientPatcher.patchByteBufferBuilderBrowserReserve | * | JavaScript-only patch.
+MinecraftClientPatcher.patchBeardifierBrowserPackedCompute | * | JavaScript-only patch.
+MinecraftClientPatcher.patchImprovedNoiseBrowserHotPath | * | JavaScript-only patch.
+MinecraftClientPatcher.patchPerlinNoiseBrowserDoubleWrap | * | JavaScript-only patch.
+MinecraftClientPatcher.patchNoiseInterpolatorBrowserLerp | * | JavaScript-only patch.
+MinecraftClientPatcher.patchDensityFunctionsPureTransformersBrowserDirect | * | JavaScript-only patch.
+Minecraft12111BrowserPatcher.patchChunkGenerationCooperation | 1.21.11 | JavaScript-only patch.
+MinecraftClientPatcher.patchBlockStateBaseBrowserStartupYield | * | JavaScript-only patch.
+MinecraftClientPatcher.patchBlocksBrowserStartupYield | * | JavaScript-only patch.
+MinecraftClientPatcher.patchBuiltInRegistriesBrowserStartupYield | * | JavaScript-only patch.
+MinecraftClientPatcher.patchFaceBakeryBrowserFloatTolerance | * | JavaScript-only patch.
+MinecraftClientPatcher.patchNoiseChunkBrowserSynchronous | * | JavaScript-only patch.
+MinecraftClientPatcher.patchNoiseChunkCacheOnceBrowserIntCounters | * | JavaScript-only patch.
+MinecraftClientPatcher.patchNoiseChunkContextBrowserIntCounters | * | JavaScript-only patch.
+MinecraftClientPatcher.patchSimpleJsonResourceReloadListenerBrowserStartupYield | * | JavaScript-only patch.
+ServerPatches263.patchRegistryLoadTaskBrowserStartupYield | >=26.3 | JavaScript-only patch.

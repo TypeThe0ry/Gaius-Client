@@ -74,6 +74,18 @@ def carry_shader_toolchain(client: Path, output: Path) -> None:
             shutil.copy2(source, output / name)
 
 
+UNBUNDLED_JS_FALLBACK_FILES = (
+    "classes.js",
+    "classes.js.gz",
+    "classes.js.br",
+    "classes.js.build.json",
+    "singleplayer-server.js",
+    "singleplayer-server.js.gz",
+    "singleplayer-server.js.br",
+    "singleplayer-server.js.build.json",
+)
+
+
 def prepare_input(profile: str, fallback: Path, output: Path, frozen: Path | None = None) -> Path:
     preserve_existing(output)
     copy_tree(frozen if frozen is not None else fallback, output)
@@ -84,7 +96,16 @@ def prepare_input(profile: str, fallback: Path, output: Path, frozen: Path | Non
             source = fallback / name
             if source.is_file():
                 shutil.copy2(source, output / name)
-    shutil.copy2(ROOT / "port/web/launcher/index.template.html", output / "index.html")
+    else:
+        # --js-role missing never bundles legacy JS fallback files; drop any
+        # stray copies from the Wasm dist before postprocess-index-html hashes
+        # singleplayerBuildToken.
+        for name in UNBUNDLED_JS_FALLBACK_FILES:
+            (output / name).unlink(missing_ok=True)
+    # The postprocessor rewrites this copy even when the exported template is read-only.
+    index = output / "index.html"
+    index.unlink(missing_ok=True)
+    shutil.copyfile(ROOT / "port/web/launcher/index.template.html", index)
     shutil.copy2(ROOT / "port/web/boot/gaius-boot.js", output / "gaius-boot.js")
     shutil.copy2(ROOT / "port/web/sw/gaius-sw.js", output / "gaius-sw.js")
     classes = fallback / "classes.wasm"

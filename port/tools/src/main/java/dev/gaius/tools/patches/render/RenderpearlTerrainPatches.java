@@ -230,8 +230,8 @@ public final class RenderpearlTerrainPatches {
         extract.instructions.remove(dup);
         extract.instructions.remove(allocationInit);
         extract.instructions.remove(store);
-        write(node, root.resolve(LEVEL_RENDERER + ".class"));
-        System.out.println("Patched 26.3 reusable LevelRenderer draw-group cache");
+        ChunkDrawDescriptorPatches.apply(jar, root, node, extract);
+        System.out.println("Patched 26.3 reusable draw-group map and opt-in mesh descriptors");
     }
 
     /**

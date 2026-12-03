@@ -47,7 +47,10 @@ LWJGL — BSD-3-Clause
 Copyright the LWJGL contributors.
 Upstream: https://github.com/LWJGL/lwjgl3
 LWJGL-derived replacement classes and UTF-8 memory backend are excluded from
-this repository.
+this repository. The four local-generator recipe templates under
+patcher/recipes/ (lwjgl-263-GL.java.in, lwjgl-263-GLCapabilities.java.in,
+lwjgl-263-STBImage.java.in, lwjgl-memory-263.java.in) retain BSD-3-Clause
+LWJGL attribution comments in their source headers.
 
 mojang-logging — MIT
 Copyright Mojang Studios.

@@ -111,6 +111,16 @@ public final class BrowserWorldgenKernel {
         }
     }
 
+    /** FEATURES watchdog: retry host-to-Java dispatch instead of silently dropping a scheduled task. */
+    public static boolean scheduleReliableTimeout(Runnable task, int delayMillis) {
+        if (task == null) return false;
+        try {
+            return scheduleReliableTimeoutNative(() -> runOnJavaThread(task), Math.max(1, delayMillis));
+        } catch (Throwable error) {
+            return false;
+        }
+    }
+
     /** Counts a Java-side fallback in the shared worldgen telemetry. */
     public static void noteHostFallback(String stage, String reason) {
         try {
@@ -147,6 +157,11 @@ public final class BrowserWorldgenKernel {
      * where SURFACE is its own step); the result's {@code token} field names it (0: not kept).
      */
     public static final int FLAG_KEEP_NOISE = 1 << 8;
+    /**
+     * Facade-side flag: omit uniform section index slices in flat results when the consumer
+     * supports {@code compactIndices} (26.3, gated by high-RD memory cap).
+     */
+    public static final int FLAG_COMPACT_INDICES = 1 << 9;
     private static final int[] NO_RING = new int[0];
 
     /**
@@ -234,10 +249,22 @@ public final class BrowserWorldgenKernel {
         void accept();
     }
 
+    @JSFunctor
+    private interface TimeoutAttempt extends JSObject {
+        boolean accept();
+    }
+
     // ---- reading results into Java arrays ----
 
     public static int chunkInt(KernelChunk chunk, String field) {
         return intField(chunk, field);
+    }
+
+    /** Releases typed-array references on a flat JS result once Java has copied them out. */
+    public static void releaseChunk(KernelChunk chunk) {
+        if (chunk != null) {
+            releaseChunkNative(chunk);
+        }
     }
 
     /** Copies an Int32Array field of a chunk result; {@code null} when absent. */
@@ -306,6 +333,16 @@ public final class BrowserWorldgenKernel {
     @JSBody(params = {"task", "delay"}, script =
             "setTimeout(function () { task(); }, delay); return true;")
     private static native boolean scheduleTimeoutNative(TimeoutCallback task, int delay);
+
+    @JSBody(params = {"attempt", "delay"}, script = """
+            if (typeof setTimeout !== 'function') return false;
+            function dispatch() {
+                if (!attempt()) setTimeout(dispatch, 16);
+            }
+            setTimeout(dispatch, delay);
+            return true;
+            """)
+    private static native boolean scheduleReliableTimeoutNative(TimeoutAttempt attempt, int delay);
 
     @JSBody(params = {"stage", "reason"}, script =
             "var k = globalThis.GaiusWorldgenKernel;"
@@ -381,6 +418,12 @@ public final class BrowserWorldgenKernel {
 
     @JSBody(params = {"chunk", "field"}, script = "return chunk[field] | 0;")
     private static native int intField(KernelChunk chunk, String field);
+
+    @JSBody(params = "chunk", script =
+            "chunk.paletteOffsets = null; chunk.palettes = null; chunk.indices = null;"
+            + " chunk.uniform = null; chunk.worldSurface = null; chunk.oceanFloor = null;"
+            + " chunk.postProcessing = null; chunk.biomes = null;")
+    private static native void releaseChunkNative(KernelChunk chunk);
 
     @JSBody(params = {"chunk", "field"}, script = "var a = chunk[field]; return a ? a.length : -1;")
     private static native int arrayLength(KernelChunk chunk, String field);

@@ -48,6 +48,29 @@ class BackgroundAssetsTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "invalid indexed background"):
                 pack.build(listing, jar, root, output, index)
 
+    def test_java_on_web_edition_override(self):
+        texture = pack.edition_texture_bytes()
+        self.assertEqual(texture[:16], b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+        self.assertEqual(struct.unpack_from(">II", texture, 16), (512, 64))
+        self.assertEqual(hashlib.sha256(texture).hexdigest(),
+                         "8faef9d3d11ec4241cec32827e249847a52f89bee1d281629ebfae9db8bc35cc")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            listing, jar, output = (root / name for name in ("resources.txt", "client.jar", "output.gz"))
+            listing.write_text("\n".join(sorted(pack.REQUIRED_RESOURCES)), encoding="utf-8")
+            with zipfile.ZipFile(jar, "w") as archive:
+                for name in pack.REQUIRED_RESOURCES:
+                    archive.writestr(name, b"original-jar-resource")
+            original = jar.read_bytes()
+            pack.build(listing, jar, root, output)
+            data = gzip.decompress(output.read_bytes())
+            size = struct.unpack_from("<I", data, 8)[0]
+            entries = json.loads(data[12:12 + size])
+            for name, (offset, length) in entries.items():
+                content = data[12 + size + offset:12 + size + offset + length]
+                self.assertEqual(content, texture if name == pack.EDITION_TEXTURE else b"original-jar-resource")
+            self.assertEqual(jar.read_bytes(), original)
+
 
 if __name__ == "__main__":
     unittest.main()

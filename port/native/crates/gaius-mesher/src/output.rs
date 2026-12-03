@@ -321,7 +321,6 @@ mod tests {
                 u: 0.25,
                 v: 0.75,
                 light: crate::mth::smooth_pack(123, 231),
-                ..Vertex::default()
             },
             Vertex {
                 x: 0.0,

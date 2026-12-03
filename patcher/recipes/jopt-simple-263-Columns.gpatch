@@ -1,0 +1,44 @@
+gaius-source-patch 2
+base 94e6c8eea43e79a263f9793fd7e5f50d12b2ca5e0eba77986debbc4f9695cfe2
+result b57448525dc819f59c067b7cfaa6bede2133137c2e63c058bbaffb87c74095b4
+@@ 0 0
++/*
++ * Copyright (c) Paul Holser
++ * SPDX-License-Identifier: MIT
++ *
++ * Derived from jopt-simple's Columns layout helper.
++ * Modified for Gaius: keep lines whole without BreakIterator.
++ */
+=1 1
+@@ 2 1
+@@ 4 0
++import java.util.Collections;
+@@ 6 2
++/**
++ * Browser-safe jopt-simple layout that avoids java.text.BreakIterator. Every
++ * line is kept whole; the static piecesOf/wrapLine surface is the shape the
++ * Gaius jopt-simple bytecode patcher detects as already patched.
++ */
++final class Columns {
++    static final int INDENT_WIDTH = 2;
+=1 1
+@@ 17 6
++        List<String> option = piecesOf(row.option, optionWidth);
++        List<String> description = piecesOf(row.description, descriptionWidth);
++        int size = Math.max(option.size(), description.size());
++        List<Row> rows = new ArrayList<>(size);
++        for (int i = 0; i < size; i++) {
++            rows.add(new Row(itemOrEmpty(option, i), itemOrEmpty(description, i)));
+@@ 24 1
+@@ 29 1
++        return index < items.size() ? items.get(index) : "";
+@@ 32 6
++    /** Static surface recognized by the Gaius jopt-simple bytecode patcher. */
++    static List<String> piecesOf(String text, int width) {
++        return Collections.singletonList(text == null ? "" : text);
+=14 1
+@@ 39 33
++    static void wrapLine(String text, int width, List<String> sink) {
++        if (text != null && !text.isEmpty()) {
++            sink.add(text);
+=23 1

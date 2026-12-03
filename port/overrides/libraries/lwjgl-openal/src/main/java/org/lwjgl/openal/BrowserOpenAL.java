@@ -707,6 +707,16 @@ public final class BrowserOpenAL {
             """)
     public static native void init();
 
+    private static boolean stateInitialized;
+
+    private static void ensureInit() {
+        if (dev.gaius.browser.JsBatch.enabled() && stateInitialized) {
+            return;
+        }
+        BrowserOpenAL.init();
+        stateInitialized = true;
+    }
+
     @JSBody(params = "enabled", script = """
             const state = window.__gaiusOpenAL;
             if (!state) return;
@@ -842,7 +852,7 @@ public final class BrowserOpenAL {
     }
 
     public static int genSource() {
-        init();
+        ensureInit();
         return genSourceJs();
     }
 
@@ -914,12 +924,12 @@ public final class BrowserOpenAL {
     public static native boolean isSource(int source);
 
     public static void sourcef(int source, int parameter, float value) {
-        init();
+        ensureInit();
         sourcefJs(source, parameter, value);
     }
 
     public static void source3f(int source, int parameter, float x, float y, float z) {
-        init();
+        ensureInit();
         source3fJs(source, parameter, x, y, z);
     }
 
@@ -1012,7 +1022,7 @@ public final class BrowserOpenAL {
     private static native void source3fJs(int source, int parameter, float x, float y, float z);
 
     public static void sourcei(int source, int parameter, int value) {
-        init();
+        ensureInit();
         sourceiJs(source, parameter, value);
     }
 
@@ -1201,17 +1211,17 @@ public final class BrowserOpenAL {
     private static native int sourceUnqueueBufferJs(int source);
 
     public static void sourcePlay(int source) {
-        init();
+        ensureInit();
         sourcePlayJs(source);
     }
 
     public static void sourcePause(int source) {
-        init();
+        ensureInit();
         sourcePauseJs(source);
     }
 
     public static void sourceStop(int source) {
-        init();
+        ensureInit();
         sourceStopJs(source);
     }
 
@@ -1339,7 +1349,7 @@ public final class BrowserOpenAL {
     private static native void sourceStopJs(int source);
 
     public static int genBuffer() {
-        init();
+        ensureInit();
         return genBufferJs();
     }
 
@@ -1669,7 +1679,7 @@ public final class BrowserOpenAL {
     private static native int getBufferiJs(int buffer, int parameter);
 
     public static void listenerf(int parameter, float value) {
-        init();
+        ensureInit();
         listenerfJs(parameter, value);
     }
 
@@ -1688,7 +1698,7 @@ public final class BrowserOpenAL {
     }
 
     public static void listener3f(int parameter, float x, float y, float z) {
-        init();
+        ensureInit();
         listener3fJs(parameter, x, y, z);
     }
 
@@ -1729,7 +1739,7 @@ public final class BrowserOpenAL {
     public static void listenerOrientation(
             float forwardX, float forwardY, float forwardZ,
             float upX, float upY, float upZ) {
-        init();
+        ensureInit();
         listenerOrientationJs(forwardX, forwardY, forwardZ, upX, upY, upZ);
     }
 
@@ -1756,7 +1766,7 @@ public final class BrowserOpenAL {
             float positionX, float positionY, float positionZ,
             float forwardX, float forwardY, float forwardZ,
             float upX, float upY, float upZ) {
-        init();
+        ensureInit();
         listenerTransformJs(positionX, positionY, positionZ,
                 forwardX, forwardY, forwardZ, upX, upY, upZ);
     }
@@ -1777,7 +1787,7 @@ public final class BrowserOpenAL {
             float upX, float upY, float upZ);
 
     public static void distanceModel(int model) {
-        init();
+        ensureInit();
         distanceModelJs(model);
     }
 

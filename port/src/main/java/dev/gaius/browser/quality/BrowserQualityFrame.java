@@ -1,5 +1,6 @@
 package dev.gaius.browser.quality;
 
+import dev.gaius.browser.JsBatch;
 import org.joml.Matrix4fc;
 import org.teavm.jso.JSBody;
 
@@ -120,6 +121,9 @@ public final class BrowserQualityFrame {
             m32 = matrix.m32();
             m33 = matrix.m33();
         }
+        if (JsBatch.enabled()) {
+            JsBatch.flushGpuCommands();
+        }
         endLevelJs(colorTexture, depthTexture, outlineTexture, width, height,
                 scaled ? scaledWidth : width, scaled ? scaledHeight : height,
                 m00, m11, m20, m21, m22, m23, m32, m33);
@@ -165,6 +169,9 @@ public final class BrowserQualityFrame {
         viewportWidthScaled = false;
         boolean skipped = worldSkipped;
         worldSkipped = false;
+        if (JsBatch.enabled()) {
+            JsBatch.flushGpuCommands();
+        }
         worldFrameDoneJs(colorTexture, width, height, skipped, inventoryThrottled);
     }
 

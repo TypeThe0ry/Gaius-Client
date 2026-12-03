@@ -1,0 +1,41 @@
+gaius-source-patch 2
+base bbcda31e0999bfd0970a370e7ba5aabab8b77806b2539a3356e23ed90a7cfe9e
+result d989b4f0d9e976446b1489a9467c67d15e16bc67b1041049a95403ce2b9bfe7c
+@@ 1 1
++ *  Copyright Alexey Andreev and TeaVM contributors.
+@@ 14 0
+=2 1
++ *  Modified for Gaius: Used only exact, int-bounded spliterator size estimates.
+@@ 15 0
+=16 1
+@@ 17 1
+@@ 22 0
++/**
++ * TeaVM 0.15's stream over a spliterator, with a size estimate that toArray() may trust. A
++ * spliterator's estimate is exact only when it reports SIZED; any other spliterator may return an
++ * estimate below its real size, and an estimate above Integer.MAX_VALUE does not survive the
++ * conversion to int. TeaVM used every estimate as the size of the array that toArray() fills and
++ * wrote past its end when the estimate was too small. Unknown sizes are -1 now (toArray() then
++ * collects into a list first).
+=14 1
+@@ 23 0
++    private static final int SIZED = 0x00000040;
+=16 1
+@@ 40 0
+=29 1
+=55 1
++        if (!spliterator.hasCharacteristics(SIZED)) {
++            return -1;
+=36 1
++        long size = spliterator.estimateSize();
++        return size >= 0 && size <= Integer.MAX_VALUE ? (int) size : -1;
+=27 1
+=16 1
+=29 1
+=60 1
++        return spliterator.hasCharacteristics(SIZED) ? spliterator.estimateSize() : super.count();
+=27 1
+=16 1
+@@ 53 5
+=63 1
+@@ 59 6

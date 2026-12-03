@@ -1,0 +1,24 @@
+gaius-source-patch 2
+base 7668e5c64206da77a4e87b5f9252d521414dd11667918796df6f2699ddaa3804
+result 653c8c137707cf20f4ebb58f0761760dc79ca34c4a5f695a99f619ad382711b9
+@@ 60 1
++ * <li>TypeSet (WebAssembly GC only): the dependency nodes of a shared type set iterate in
+@@ 63 4
+@@ 110 2
+@@ 306 1
+@@ 312 2
+@@ 333 4
+@@ 343 0
+~333 12
+~334 12
+~335 16
+=212 1
+@@ 1240 76
+@@ 1379 1
++     * WebAssembly GC only (reproducible output): a TypeSet that several dependency nodes share
+@@ 1384 2
++     * class list of the link step, and the WebAssembly GC backend derives the class tags, the
+@@ 1391 4
++     * is only used as a set and through {@code Set} methods; the field is an Object. TeaVM 0.16
++     * has the same code; the JavaScript build keeps the stock class (its output stays as it
++     * is).

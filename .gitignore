@@ -23,3 +23,135 @@ __pycache__/
 /port/mc/shared/renderpearl-1/client/java/net/minecraft/server/packs/FixedPathPackResources.java
 /port/overrides/client/src/main/java/net/minecraft/SystemReport.java
 /port/overrides/libraries/mojang-logging/src/main/java/com/mojang/logging/LogUtils.java
+
+# Existing tracked copies stay available to private builds.
+/apps/bridge/protocols/774.json
+/apps/bridge/protocols/776.json
+/apps/bridge/protocols/777.json
+/patcher/asset-selection.json
+/patcher/recipes/legacy-js-263/edits/patch-manifest.js.gpatch
+/port/mc/profiles/*/kernel-mirror.lock
+/port/mc/profiles/*/patch-manifest*.json
+/port/mc/profiles/*/spi.fingerprint
+/port/mc/profiles/*/usage.lock
+/port/native/kernel-classes/features.txt
+/port/native/kernel-mirror.toml
+/port/native/reviews/features-lock-entry.json
+/port/native/reviews/mesh-vertex-stride.json
+/port/native/reviews/ore-lock-entries.json
+/port/scripts/link-gap/known-*.json
+/port/tools/patchkit/acknowledgements.json
+/port/tools/patchkit/classification.tsv
+/port/tools/target-skips/*.txt
+
+# Browser release builds and platform smoke bundles are build outputs: never
+# commit them (they were repeatedly uploaded through Git LFS). Keep them on the
+# NAS / release assets instead.
+port/web/dist/
+port/web/smoke/platform-smoke*.js
+port/web/smoke/platform-smoke*.js.map
+port/web/smoke/platform-smoke*.js.teavmdbg
+
+# Rebuildable Maven data and diagnostic output.
+port/target/
+apps/server-plugin/target/
+
+# Keep browser platform-overlay source visible while ignoring any other local
+# copied library trees.  A library overlay directory needs its own pair of
+# lines here before it gets sources; every overlay=yes module of the LWJGL
+# step table in build-overlays.sh is listed.
+!port/overrides/libraries/
+port/overrides/libraries/*
+!port/overrides/libraries/lwjgl/
+!port/overrides/libraries/lwjgl/**
+!port/overrides/libraries/lwjgl-openal/
+!port/overrides/libraries/lwjgl-openal/**
+!port/overrides/libraries/lwjgl-opengl/
+!port/overrides/libraries/lwjgl-opengl/**
+!port/overrides/libraries/lwjgl-glfw/
+!port/overrides/libraries/lwjgl-glfw/**
+!port/overrides/libraries/lwjgl-sdl/
+!port/overrides/libraries/lwjgl-sdl/**
+!port/overrides/libraries/lwjgl-shaderc/
+!port/overrides/libraries/lwjgl-shaderc/**
+!port/overrides/libraries/lwjgl-spvc/
+!port/overrides/libraries/lwjgl-spvc/**
+!port/overrides/libraries/lwjgl-stb/
+!port/overrides/libraries/lwjgl-stb/**
+!port/overrides/libraries/netty-transport/
+!port/overrides/libraries/netty-transport/**
+!port/overrides/libraries/jopt-simple/
+!port/overrides/libraries/jopt-simple/**
+!port/overrides/libraries/mojang-logging/
+!port/overrides/libraries/mojang-logging/**
+!port/overrides/libraries/slf4j/
+!port/overrides/libraries/slf4j/**
+!port/overrides/libraries/gson/
+!port/overrides/libraries/gson/**
+
+# Local dependencies, environment files, coverage, and editor state.
+/work/
+node_modules/
+.pnpm-store/
+.npm/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+.DS_Store
+.idea/
+.vscode/
+*.iml
+*.log
+*.log.gz
+logs/
+*.tsbuildinfo
+coverage/
+.coverage
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.py[cod]
+
+# Local compiler/disassembly scratch produced by one-off migration probes.
+# Keep it on disk for diagnosis, but never publish it as repository source.
+/com/
+/io/
+/net/
+/_digest27.txt
+/chunk45-raw.txt
+/8800])
+/8800])'
+
+# TeaVM intermediate/debug files are not release artifacts. Versioned browser
+# releases and platform-smoke bundles remain checked in through Git LFS.
+port/web/dist/*.map
+port/web/dist/*.teavmdbg
+port/web/dist/*.release-bak
+port/web/dist/**/*.map
+port/web/dist/**/*.teavmdbg
+port/web/dist/**/*.release-bak
+
+# Local release, CI, acceptance and probe output kept beside the checkout.
+# Evidence and staged release files live under /artifacts/ and port/target/;
+# none of it is repository source.
+/_tmp*
+/tmp-*
+/tmp_*
+/ci-dist-*
+/ci-artifacts-*
+/release-dist-*
+/postcheck_*
+/evidence-*
+/artifacts/
+/build-logs/
+/paper_evidence/
+/port/artifacts/
+*.javap.txt
+*.orig
+*.bak
+*.rej
+port/web/dist/*.release-backup-*/
+port/web/dist/**/*.release-backup-*/

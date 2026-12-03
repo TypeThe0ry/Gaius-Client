@@ -638,3 +638,18 @@ pub fn encode_surface_with(
     out.extend_from_slice(chunk);
     out
 }
+
+#[cfg(all(test, feature = "features-kernel"))]
+pub(crate) fn unregistered_valid_gfir() -> Vec<u8> {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/26.3/features/wp5/gfir-26.3-stale-wp5.bin"
+    );
+    let path = std::env::var_os("GAIUS_TEST_STALE_GFIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| fixture.into());
+    let image = std::fs::read(path).expect("read stale GFIR fixture");
+    assert!(gaius_worldgen::features::ir::FeatureIr::decode_complete(&image).is_ok());
+    assert!(gaius_worldgen::features::ir::validate_gfir_profile(&image, "26.3", "test").is_err());
+    image
+}

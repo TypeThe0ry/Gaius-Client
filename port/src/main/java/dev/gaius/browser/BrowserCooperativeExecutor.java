@@ -48,8 +48,12 @@ public final class BrowserCooperativeExecutor implements Executor {
         return new BrowserCooperativeExecutor(delegate);
     }
 
+    private static boolean isWorkerRuntime() {
+        return JsBatch.enabled() ? JsBatch.isWorkerRuntime() : isWorkerRuntimeJs();
+    }
+
     @JSBody(script = "return typeof WorkerGlobalScope !== 'undefined' && globalThis instanceof WorkerGlobalScope;")
-    private static native boolean isWorkerRuntime();
+    private static native boolean isWorkerRuntimeJs();
 
     @Override
     public void execute(Runnable command) {

@@ -1,0 +1,77 @@
+gaius-source-patch 2
+base 9afbfe7445e6c59c70ed771334842dfdf98d5cfb4a936a3f9b532c8114b4a283
+result b3ae6d7d4bd574a5f56df8cfc650eb70ea46e42cdfcb2b9df410cd535b4c6583
+@@ 1 2
+@@ 14 0
+=2 1
++ *  Based on TeaVM 0.15's TInputStreamReader (Copyright Alexey Andreev, Apache License 2.0).
++ *  Modified for Gaius: the byte buffer of a reader over a plain ByteArrayInputStream is sized
++ *  from the bytes the stream holds (at least 64, at most the original 8192) instead of always
++ *  8192 bytes. Every other line is TeaVM's.
+@@ 15 0
+=16 1
+@@ 22 0
++import org.teavm.classlib.java.nio.charset.TCoderResult;
+@@ 26 0
++/**
++ * TeaVM's InputStreamReader with a smaller byte buffer for in-memory input.
+=2 1
++ * <p>The resource reload opens thousands of small JSON files as {@code new InputStreamReader(new
++ * ByteArrayInputStream(bytes), UTF_8)}, and each reader zeroed an 8 KiB byte array. For a stream
++ * whose class is exactly {@link TByteArrayInputStream}, {@code available()} is the exact number of
++ * bytes left and {@code read(b, off, len)} returns {@code min(len, available())}; the buffer then
++ * gets {@code max(64, available())} bytes, capped at 8192. Whenever that is below 8192 the first
++ * read takes every byte of the stream, exactly as the 8192-byte buffer did, and every later read
++ * returns -1, so the decoder sees the same bytes in the same calls and the reader returns the same
++ * characters, counts, {@code ready()} answers and end of stream as before. Any other stream
++ * (subclasses included, whose {@code available()} or {@code read} may differ) keeps 8192 bytes.
+=14 1
+@@ 27 0
++    private static final int DEFAULT_IN_DATA = 8192;
++    private static final int MIN_IN_DATA = 64;
+@@ 29 4
++    private byte[] inData;
++    private TByteBuffer inBuffer;
++    private char[] outData;
++    private TCharBuffer outBuffer;
+@@ 51 0
++        inData = new byte[inDataSize(in)];
++        inBuffer = TByteBuffer.wrap(inData);
++        outData = new char[1024];
++        outBuffer = TCharBuffer.wrap(outData);
+@@ 57 1
++    private static int inDataSize(TInputStream in) {
++        if (in == null || in.getClass() != TByteArrayInputStream.class) {
++            return DEFAULT_IN_DATA;
+=62 1
++        int available = ((TByteArrayInputStream) in).available();
++        return available >= DEFAULT_IN_DATA ? DEFAULT_IN_DATA : Math.max(MIN_IN_DATA, available);
+=38 1
+=16 1
++    private static TCharset getCharset(String charsetName) throws TUnsupportedEncodingException {
+@@ 103 1
+@@ 107 1
++    private boolean ensureBufferHasData(boolean blocking) throws IOException {
+@@ 111 1
++        return fillBuffer(blocking);
+@@ 114 1
++    private boolean fillBuffer(boolean blocking) throws IOException {
+@@ 119 3
++        boolean hasData = !blocking;
++        boolean result = true;
++        boolean decoded = false;
+@@ 124 5
++                int position = outBuffer.position();
++                TCoderResult coderResult = decoder.decode(inBuffer, outBuffer, streamEof);
++                decoded = true;
++                hasData |= outBuffer.position() > position;
++                if (coderResult.isOverflow()) {
+@@ 130 1
++                } else if (!coderResult.isUnderflow()) {
+@@ 134 2
++            if (stream.available() <= 0 && hasData) {
++                result = false;
+@@ 144 1
++            if (!decoded || decoder.flush(outBuffer).isUnderflow()) {
+@@ 149 1
++        return result;

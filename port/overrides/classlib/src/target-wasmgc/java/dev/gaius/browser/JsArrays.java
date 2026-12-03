@@ -236,6 +236,66 @@ public final class JsArrays {
         return address;
     }
 
+    public static void putInt32(int address, int value) {
+        Address.fromInt(address).putInt(value);
+    }
+
+    public static int getInt32(int address) {
+        return Address.fromInt(address).getInt();
+    }
+
+    public static void writeInt8At(int address, byte[] array, int offset, int count) {
+        checkRange(array.length, offset, count);
+        Address target = Address.fromInt(address);
+        for (int index = 0; index < count; index++) {
+            target.add(index).putByte(array[offset + index]);
+        }
+    }
+
+    public static void writeInt16At(int address, short[] array, int offset, int count) {
+        checkRange(array.length, offset, count);
+        Address target = Address.fromInt(address);
+        for (int index = 0; index < count; index++) {
+            target.add(index << 1).putShort(array[offset + index]);
+        }
+    }
+
+    public static void writeInt32At(int address, int[] array, int offset, int count) {
+        checkRange(array.length, offset, count);
+        Address target = Address.fromInt(address);
+        for (int index = 0; index < count; index++) {
+            target.add(index << 2).putInt(array[offset + index]);
+        }
+    }
+
+    public static void writeFloat32At(int address, float[] array, int offset, int count) {
+        checkRange(array.length, offset, count);
+        Address target = Address.fromInt(address);
+        for (int index = 0; index < count; index++) {
+            target.add(index << 2).putFloat(array[offset + index]);
+        }
+    }
+
+    public static void readInt8At(int address, byte[] array, int offset, int count) {
+        checkRange(array.length, offset, count);
+        Address source = Address.fromInt(address);
+        for (int index = 0; index < count; index++) {
+            array[offset + index] = source.add(index).getByte();
+        }
+    }
+
+    /** Allocates a permanent 8-byte aligned linear-memory block. */
+    public static int allocAligned8(int byteCount) {
+        if (byteCount <= 0) {
+            throw new IllegalArgumentException("Invalid linear allocation: " + byteCount);
+        }
+        Address base = Heap.alloc(byteCount + 8);
+        if (base.toInt() == 0) {
+            throw new OutOfMemoryError("Linear-memory allocation: " + byteCount + " bytes");
+        }
+        return (base.toInt() + 7) & ~7;
+    }
+
     private static void checkRange(int length, int offset, int count) {
         if (offset < 0 || count < 0 || offset > length - count) {
             throw new IndexOutOfBoundsException("Invalid upload range: offset=" + offset

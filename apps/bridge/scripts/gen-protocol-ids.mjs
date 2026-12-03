@@ -1,16 +1,18 @@
 import {createHash} from "node:crypto";
 import {spawnSync} from "node:child_process";
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync} from "node:fs";
+import {existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
+    renameSync, rmSync, writeFileSync} from "node:fs";
 import {delimiter, dirname, isAbsolute, join, relative, resolve, sep} from "node:path";
 import {fileURLToPath, pathToFileURL} from "node:url";
 import {LOGIN_LAYOUT_VERSION, PROTOCOL_SCHEMA_VERSION, RELAY_KEYS,
     validateProtocolTable} from "../dist/protocol-schema.js";
 
 const repository = fileURLToPath(new URL("../../../", import.meta.url));
+const lockPrefix = "apps/bridge/protocols/";
 
 export function parseOptions(args) {
     const options = {};
-    const switches = new Set(["all", "check", "skip-missing", "help"]);
+    const switches = new Set(["all", "check", "local", "skip-missing", "help"]);
     const values = new Set(["profile", "server-root", "server-jar", "client-work", "java", "out"]);
     for (let index = 0; index < args.length; index++) {
         const key = args[index].replace(/^--/u, "");
@@ -36,6 +38,7 @@ export function parseOptions(args) {
     if (options["skip-missing"] && !options.check) {
         throw new Error("--skip-missing is only allowed with --check");
     }
+    if (options.local && options.check) throw new Error("--local and --check are mutually exclusive");
     if (!options.out) throw new Error("--out <scratch-directory> is required");
     if (options.profile && !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u.test(options.profile)) {
         throw new Error("Invalid profile id");
@@ -191,12 +194,30 @@ function generateReport(profile, jar, options, output) {
     return tableFromReport(profile, JSON.parse(readFileSync(packets, "utf8")), provenance);
 }
 
+function loadLocalProtocolLock(root, profiles, all) {
+    const lock = JSON.parse(readFileSync(join(root, "patcher", "local-metadata.lock"), "utf8"));
+    if (lock === null || typeof lock !== "object" || Array.isArray(lock)) {
+        throw new Error("Invalid local-metadata.lock");
+    }
+    const keys = profiles.map(profile => `${lockPrefix}${profile.protocolVersion}.json`).sort();
+    const lockedKeys = Object.keys(lock).filter(key => key.startsWith(lockPrefix)).sort();
+    if (all && (lockedKeys.length !== keys.length || lockedKeys.some((key, index) => key !== keys[index]))) {
+        throw new Error("Protocol table file set disagrees with local-metadata.lock");
+    }
+    for (const key of keys) {
+        if (typeof lock[key] !== "string" || !/^[0-9a-f]{64}$/u.test(lock[key])) {
+            throw new Error(`Missing or invalid SHA-256 in local-metadata.lock: ${key}`);
+        }
+    }
+    return lock;
+}
+
 export function runGenerator(args, root = repository) {
     const options = parseOptions(args);
     if (options.help) {
         console.log("Usage: node apps/bridge/scripts/gen-protocol-ids.mjs (--all | --profile <id>) " +
             "--out <scratch-directory> [--server-root <dir> | --server-jar <jar>] [--java <exe-or-home>] " +
-            "[--client-work <verified-client-work-dir>] [--check [--skip-missing]]");
+            "[--client-work <verified-client-work-dir>] [--local | --check [--skip-missing]]");
         return {checked: 0, skipped: 0};
     }
     const profiles = loadVersionProfiles(root, options.profile);
@@ -228,7 +249,12 @@ export function runGenerator(args, root = repository) {
     if (isWithin(resolve(root), output) || isWithin(resolveExistingPath(resolve(root)), actualOutput)) {
         throw new Error("Scratch output must be outside the repository, including the committed protocol tables");
     }
-    mkdirSync(output, {recursive: true});
+    if (options.local && lstatSync(output, {throwIfNoEntry: false})) {
+        throw new Error(`Local protocol output already exists: ${output}`);
+    }
+    const lock = options.local ? loadLocalProtocolLock(root, profiles, options.all) : undefined;
+    mkdirSync(options.local ? dirname(output) : output, {recursive: true});
+    const scratch = options.local ? mkdtempSync(join(dirname(output), ".bridge-protocol-reports-")) : output;
     const candidates = [];
     let skipped = 0;
     for (const profile of profiles) {
@@ -240,15 +266,32 @@ export function runGenerator(args, root = repository) {
             skipped++;
             continue;
         }
-        const text = serializeTable(generateReport(profile, jar, options, output));
+        const text = serializeTable(generateReport(profile, jar, options, scratch));
         const filename = `${profile.protocolVersion}.json`;
-        writeFileSync(join(output, filename), text, "utf8");
+        if (!options.local) writeFileSync(join(output, filename), text, "utf8");
         if (options.check && readFileSync(join(tablesDirectory, filename), "utf8") !== text) {
             throw new Error(`Protocol table drift: ${filename}; candidate saved in ${output}`);
         }
         candidates.push({filename, text});
     }
-    if (!options.check) {
+    if (options.local) {
+        const tables = join(scratch, "protocols");
+        mkdirSync(tables);
+        for (const {filename, text} of candidates) {
+            const file = join(tables, filename);
+            writeFileSync(file, text, "utf8");
+            const key = lockPrefix + filename;
+            const actual = createHash("sha256").update(readFileSync(file)).digest("hex");
+            if (actual !== lock[key]) throw new Error(`SHA-256 mismatch for ${key}: ${actual} != ${lock[key]}; see ${scratch}`);
+        }
+        if (lstatSync(output, {throwIfNoEntry: false})) throw new Error(`Local protocol output already exists: ${output}`);
+        renameSync(tables, output);
+        rmSync(scratch, {recursive: true, force: true});
+        for (const {filename} of candidates) {
+            const file = join(output, filename);
+            console.log(`SHA256 ${lock[lockPrefix + filename]}  ${file}`);
+        }
+    } else if (!options.check) {
         mkdirSync(tablesDirectory, {recursive: true});
         for (const {filename, text} of candidates) writeFileSync(join(tablesDirectory, filename), text, "utf8");
     }

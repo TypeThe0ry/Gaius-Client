@@ -1,0 +1,48 @@
+gaius-source-patch 2
+base e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+result 8caa085bed90bba23c054affe2197ee8bc8b13b1de52563a2c87912b156fdcfa
+@@ 0 0
++package dev.gaius.tools.patches.platform;
+@@ 1 0
++import static dev.gaius.tools.patches.support.ClientPatchSupport.read;
++import static dev.gaius.tools.patches.support.ClientPatchSupport.writeComputeFrames;
+=0 1
++import java.io.IOException;
++import java.nio.file.Path;
++import org.objectweb.asm.Opcodes;
++import org.objectweb.asm.tree.ClassNode;
++import org.objectweb.asm.tree.MethodInsnNode;
+=0 1
++/** Clock substitutions for frame-budgeted client code whose classes are compiled into overlays. */
++public final class ClockPatches {
++    private ClockPatches() {
++    }
+=0 1
++    public static void patchBrowserModelDependencySchedulerExactClock(String jar, Path output)
++            throws IOException {
++        String owner = "net/minecraft/client/resources/model/BrowserModelDependencyScheduler";
++        ClassNode node = read(jar, owner + ".class");
++        int replacements = 0;
++        for (var method : node.methods) {
++            for (var instruction = method.instructions.getFirst();
++                    instruction != null;
++                    instruction = instruction.getNext()) {
++                if (!(instruction instanceof MethodInsnNode call)
++                        || call.getOpcode() != Opcodes.INVOKESTATIC
++                        || !call.owner.equals("java/lang/System")
++                        || !call.name.equals("nanoTime")
++                        || !call.desc.equals("()J")) {
++                    continue;
++                }
++                call.owner = "dev/gaius/browser/HostClock";
++                call.name = "exactNanoTime";
++                replacements++;
++            }
++        }
++        if (replacements != 3) {
++            throw new IllegalStateException(owner + " expected 3 exact-clock call sites, found " + replacements);
++        }
++        writeComputeFrames(node, output);
++    }
++}
+=0 1

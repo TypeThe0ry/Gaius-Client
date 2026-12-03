@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 
@@ -18,12 +19,19 @@ def _read_registry(path: Path) -> dict:
     return document
 
 
+def registry_source(root: Path) -> Path:
+    configured = os.environ.get("GAIUS_RELAY_NODES_FILE")
+    if configured is None:
+        return root / "relay-nodes.json"
+    path = Path(configured)
+    if not path.is_absolute():
+        raise RuntimeError("GAIUS_RELAY_NODES_FILE must be absolute")
+    return path
+
+
 def canonical_nodes(root: Path) -> list[dict]:
-    """Read the repository registry, the only source of built-in relay data."""
-    nodes = _read_registry(root / "relay-nodes.json")["nodes"]
-    if not nodes:
-        raise RuntimeError("relay-nodes.json has no built-in relay")
-    return nodes
+    """Read the selected registry; an empty valid table intentionally means no built-ins."""
+    return _read_registry(registry_source(root))["nodes"]
 
 
 def load_nodes(path: Path, root: Path, limit: int = 64) -> list[dict]:
@@ -32,7 +40,7 @@ def load_nodes(path: Path, root: Path, limit: int = 64) -> list[dict]:
     bundled = nodes[:limit]
     # The source-only public tree ships an empty registry. Release acceptance
     # still requires built-in relays via assert_artifact().
-    required = _read_registry(root / "relay-nodes.json")["nodes"]
+    required = canonical_nodes(root)
     if nodes != required:
         raise RuntimeError(f"relay registry differs from repository source: {path}")
     for expected in required:

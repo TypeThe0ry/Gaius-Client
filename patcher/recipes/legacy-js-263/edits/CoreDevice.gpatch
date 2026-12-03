@@ -1,0 +1,9 @@
+gaius-source-patch 2
+base 72e7502e771790b9968551a299c03af72b2fe15bf8ce6b8dcadf5b2b2a353e27
+result ca46b97fa97d4f5646f42c62d5d83c2de9021d3fd794100b45b8b82e1c16ce5d
+@@ 346 4
++     * A pipeline whose shaders cannot be built (a resource pack's core shader that does not
++     * translate) is replaced by the pipeline of the same name that built before (the vanilla
++     * shader, compiled at startup) when its state and interface match, so one bad shader does not
++     * make vanilla drop the whole pack ("Failed to load required shader programs"). Returns
++     * {@code null} when there is none. Always logs the pipeline and the reason to the console.

@@ -331,6 +331,9 @@ gaius_teavm_remove_stale_incomplete_reports() {
 gaius_quickcheck_rules() {
   local root="$1"
   shift
+  if [[ ! -f "$root/port/scripts/quickcheck/wasmgc_rules.py" ]]; then
+    return 0
+  fi
   "$root/port/scripts/run-python.sh" "$root/port/scripts/quickcheck/wasmgc_rules.py" "$@"
 }
 

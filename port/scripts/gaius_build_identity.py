@@ -106,6 +106,13 @@ WASM_SOURCE_FILES = (
 WASM_SOURCE_DIRECTORIES = (
     "port/src/target-wasmgc",
 )
+LOCAL_PROFILE_METADATA_FILES = (
+    "kernel-mirror.lock",
+    "patch-manifest.js.json",
+    "patch-manifest.wasmgc.json",
+    "spi.fingerprint",
+    "usage.lock",
+)
 WASM_BUILD_KEYS = (
     "target", "role", "release", "optimization", "assertionsRemoved", "telemetryStripped",
     "wasmOpt", "symbols",
@@ -422,26 +429,39 @@ def current_build_identity(root: Path) -> dict[str, object]:
     }
 
 
-def _wasm_input_paths(root: Path, profile_id: str) -> list[Path]:
+def _wasm_input_paths(root: Path, profile_id: str) -> list[tuple[str, Path]]:
     paths: dict[str, Path] = {}
     for relative in WASM_SOURCE_FILES:
         path = root / relative
         if path.is_file():
             paths[relative] = path
-    for relative in (*WASM_SOURCE_DIRECTORIES, f"port/mc/profiles/{profile_id}"):
+    profile_dir = Path("port/mc/profiles") / profile_id
+    for relative in (*WASM_SOURCE_DIRECTORIES, profile_dir):
         directory = root / relative
         if not directory.is_dir():
             continue
         for path in directory.rglob("*"):
             if path.is_file():
                 paths[path.relative_to(root).as_posix()] = path
-    return [paths[name] for name in sorted(paths)]
+    local_metadata = os.environ.get("GAIUS_LOCAL_METADATA_DIR")
+    if local_metadata:
+        # Generated metadata overrides only its own logical files. Authored
+        # files such as kernel-semantics.json remain checkout inputs.
+        metadata_root = _native_external_path(local_metadata).resolve()
+        for name in LOCAL_PROFILE_METADATA_FILES:
+            logical = profile_dir / name
+            logical_name = logical.as_posix()
+            paths.pop(logical_name, None)
+            path = metadata_root / logical
+            if path.is_file():
+                paths[logical_name] = path
+    return sorted(paths.items())
 
 
 def wasm_inputs(root: Path) -> dict[str, object]:
     root = root.resolve()
     profile, _relative, _path, _bytes = _load_profile(root)
-    return _hash_input_set(root, _wasm_input_paths(root, profile["id"]), WASM_INPUT_POLICY)
+    return _hash_named_input_set(_wasm_input_paths(root, profile["id"]), WASM_INPUT_POLICY)
 
 
 def _wasm_record(root: Path, build: object) -> dict[str, object]:

@@ -4,6 +4,7 @@ import dev.gaius.tools.patches.light.LightKernelPatches;
 import dev.gaius.tools.patches.serverworker.WorkerOverridePatches;
 import dev.gaius.tools.patches.serverworker.WorldLoaderCachePatches;
 import dev.gaius.tools.patches.worldgen.WorldgenKernelPatches;
+import dev.gaius.tools.patches.worldgen.FeaturesStatusPatches;
 import java.io.IOException;
 import java.nio.file.Path;
 
@@ -30,6 +31,13 @@ public final class MinecraftServerWorkerPatcher {
         PatchRegistry.runPart("MinecraftServerWorkerPatcher.worldLoaderCache",
                 "PERF wasmgc >=26.3",
                 () -> WorldLoaderCachePatches.patch(jar, outputRoot));
+        if (FeaturesStatusPatches.buildEnabled()) {
+            PatchRegistry.runPart("MinecraftServerWorkerPatcher.featuresShutdown", "FEATURE js wasmgc 26.3", () -> {
+                if (!FeaturesStatusPatches.patchShutdownOnly(jar, outputRoot)) {
+                    throw new IllegalStateException("26.3 FEATURES shutdown shape rejected");
+                }
+            });
+        }
         PatchRegistry.printSummary();
     }
 }

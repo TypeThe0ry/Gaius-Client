@@ -1,0 +1,76 @@
+gaius-source-patch 2
+base b4fc5d45b0923032787facd2c5fed60ae4f28aed56c20a48ec585f1b3ffa7ea8
+result d4fae1f782d71cd1d3243598931e0f014bc3609961f1bff35e4f7c961b8929aa
+@@ 14 0
+=2 1
++ *  Modified for Gaius: Adapted file reads to browser-backed persistence.
+@@ 15 0
+=16 1
+@@ 17 0
++import dev.gaius.browser.BrowserFilePersistence;
+@@ 27 0
++    private String path;
++    private boolean materializedRetained;
+@@ 29 0
++        BrowserFilePersistence.mount();
++        String absolutePath = file.getAbsolutePath();
++        try {
++            BrowserFilePersistence.materializeForOpen(absolutePath);
++        } catch (IOException exception) {
++            FileNotFoundException failure = new FileNotFoundException(absolutePath);
++            failure.initCause(exception);
++            throw failure;
+=32 1
+@@ 34 2
++        VirtualFileAccessor opened = virtualFile.createAccessor(true, false, false);
++        if (opened == null) {
+@@ 38 0
++        initialize(absolutePath, opened);
+@@ 48 0
++    public TFileInputStream(String path, VirtualFileAccessor accessor) {
++        initialize(path, accessor);
+=46 2
++    private void initialize(String path, VirtualFileAccessor opened) {
++        this.accessor = opened;
++        this.path = path;
++        try {
++            materializedRetained = BrowserFilePersistence.retainMaterializedChunkFile(path);
++        } catch (RuntimeException | Error failure) {
++            accessor = null;
++            try {
++                opened.close();
++            } catch (IOException closeFailure) {
++                failure.addSuppressed(closeFailure);
+~32 12
++            throw failure;
+=32 1
+=46 2
+@@ 64 12
+=67 1
++        if (n <= 0) {
+=55 2
++        int position = accessor.tell();
++        long skipped = Math.min(n, Math.max(0, accessor.size() - position));
++        accessor.seek(position + (int) skipped);
++        return skipped;
+@@ 86 2
++        VirtualFileAccessor opened = accessor;
++        if (opened == null) {
++            return;
+@@ 90 0
++        IOException failure = null;
++        try {
++            opened.close();
++        } catch (IOException exception) {
++            failure = exception;
++        } finally {
++            if (materializedRetained) {
++                materializedRetained = false;
++                BrowserFilePersistence.releaseMaterializedChunkFile(path, true);
+~32 12
+=32 1
++        if (failure != null) {
++            throw failure;
+=32 1
+@@ 97 1
++        return read > 0 ? buffer[0] & 0xFF : -1;

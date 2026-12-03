@@ -1,0 +1,22 @@
+gaius-source-patch 2
+base c885d5f3269c7fd027a3e07709305f692660d990e20926d9e550e5dee9ed3cb5
+result 47ef0d694c78d002d193818f5da9c66600339c0dd2603733e06c5949c71b2629
+@@ 1 1
++ *  Copyright Alexey Andreev and TeaVM contributors.
+@@ 14 0
+=2 1
++ *  Modified for Gaius: Retained seen values across the lifetime of the stream.
+@@ 15 0
+=16 1
+@@ 21 0
++/**
++ * TeaVM 0.15's distinct stream, remembering the elements it saw for the whole stream. TeaVM
++ * created the set in wrap(), that is once per next() call, and iterator(), spliterator(),
++ * skip() and concat() pull through several next() calls: every pull after the first let
++ * duplicates through again.
+=14 1
+@@ 22 0
++    private final Set<T> seen = new HashSet<>();
+=16 1
+@@ 28 7
++        return e -> !seen.add(e) || consumer.test(e);

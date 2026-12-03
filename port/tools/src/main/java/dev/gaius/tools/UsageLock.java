@@ -138,13 +138,17 @@ public final class UsageLock {
         return required;
     }
 
-    /** The port directory of a lock at port/mc/profiles/<id>/usage.lock. */
+    /** The port directory of a lock at port/mc/profiles/<id>/usage.lock (or GAIUS_LOCAL_METADATA_DIR). */
     private static Path portOf(Path lock) {
         Path port = lock.toAbsolutePath().normalize().getParent().getParent().getParent().getParent();
-        if (port == null || !Files.isDirectory(port.resolve("versions"))) {
-            throw new IllegalStateException(lock + " is not at port/mc/profiles/<profile>/usage.lock");
+        if (port != null && Files.isDirectory(port.resolve("versions"))) {
+            return port;
         }
-        return port;
+        Path configured = portDirectory();
+        if (configured != null && Files.isDirectory(configured.resolve("versions"))) {
+            return configured;
+        }
+        throw new IllegalStateException(lock + " is not at port/mc/profiles/<profile>/usage.lock");
     }
 
     private static Path portDirectory() {

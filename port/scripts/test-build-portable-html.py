@@ -700,8 +700,17 @@ for (const [name, entry] of Object.entries(names)) {
         profile = POSTPROCESS.load_profile_for_version(RENDERPEARL_ID)
         page = POSTPROCESS.patch_early_profile_id("<head>\n</head>\n", profile)
         for name in ("__gaiusProfileId", "__gaiusRenderSeam", "__gaiusPatchSet",
-                     "__gaiusTerrainSectionUniformBlock"):
+                     "__gaiusTerrainSectionUniformBlock", "__gaiusJsBatchDefault"):
             self.assertIn(f"window.{name} = ", page)
+        self.assertIn("window.__gaiusJsBatchDefault = true;", page)
+        self.assertIn("window.__gaiusCpuesdgDefault = true;", page)
+        self.assertIn("window.__gaiusSgRefreshDefault = true;", page)
+        for other_id in (CANONICAL_ID, LEGACY_ID):
+            other_profile = POSTPROCESS.load_profile_for_version(other_id)
+            other_page = POSTPROCESS.patch_early_profile_id("<head>\n</head>\n", other_profile)
+            self.assertIn("window.__gaiusJsBatchDefault = false;", other_page)
+            self.assertIn("window.__gaiusCpuesdgDefault = false;", other_page)
+            self.assertIn("window.__gaiusSgRefreshDefault = false;", other_page)
 
     def test_launcher_marker_survives_all_profiles_and_runtime_page_variants(self) -> None:
         """The portable anchor follows the Error guard after index postprocessing and Wasm

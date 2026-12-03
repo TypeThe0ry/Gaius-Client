@@ -19,7 +19,7 @@
 // the generator existed, so the TeaVM output does not change.
 
 import {existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync} from "node:fs";
-import {loadProfiles as mirrorProfiles, reviewedTable, serialize} from "../kernelmirror/kernelmirror.mjs";
+import {loadProfiles as mirrorProfiles, metadataPath, reviewedTable, serialize} from "../kernelmirror/kernelmirror.mjs";
 import {dirname, join, resolve} from "node:path";
 import {fileURLToPath} from "node:url";
 
@@ -113,7 +113,7 @@ for (const arg of args) {
 const profiles = loadProfiles(join(root, "port/versions"));
 let stale = 0;
 const regionReport = [];
-if (existsSync(join(root, "port/native/kernel-mirror.toml")) && mode !== "regions") {
+if (mode !== "regions" && existsSync(metadataPath(root, "port/native/kernel-mirror.toml"))) {
     for (const profile of mirrorProfiles(root)) {
         const path = join(root, "port/mc/profiles", profile.id, "kernel-semantics.json");
         const text = serialize(reviewedTable(root, profile));
@@ -155,6 +155,8 @@ function loadProfiles(directory) {
     const ids = new Set();
     const byCode = new Map();
     const byTuple = new Map();
+    const featureByCode = new Map();
+    const featureByVersion = new Map();
     for (const profile of result) {
         if (ids.has(profile.id)) fail(`profile id ${profile.id} is declared twice`);
         ids.add(profile.id);
@@ -169,6 +171,19 @@ function loadProfiles(directory) {
         }
         byCode.set(code, {tuple, id: profile.id});
         byTuple.set(tuple, {code, id: profile.id});
+        if (profile.featureSemantics) {
+            const feature = profile.featureSemantics;
+            if (featureByCode.has(feature.code) && featureByCode.get(feature.code).irVersion !== feature.irVersion) {
+                fail(`${profile.where}: featureSemantics.code ${feature.code} already names another IR version `
+                    + `in profile ${featureByCode.get(feature.code).id}`);
+            }
+            if (featureByVersion.has(feature.irVersion) && featureByVersion.get(feature.irVersion).code !== feature.code) {
+                fail(`${profile.where}: featureSemantics.irVersion ${feature.irVersion} already uses code `
+                    + `${featureByVersion.get(feature.irVersion).code} in profile ${featureByVersion.get(feature.irVersion).id}`);
+            }
+            featureByCode.set(feature.code, {irVersion: feature.irVersion, id: profile.id});
+            featureByVersion.set(feature.irVersion, {code: feature.code, id: profile.id});
+        }
     }
     return result;
 }
@@ -206,6 +221,19 @@ function validateProfile(profile, where) {
     }
     if (!Number.isInteger(semantics.irVersion) || semantics.irVersion < 1 || semantics.irVersion > 0xffff) {
         fail(`${where}: kernelSemantics.irVersion must be an integer 1..65535`);
+    }
+    const featureSemantics = profile.featureSemantics;
+    if (featureSemantics !== undefined) {
+        if (!featureSemantics || typeof featureSemantics !== "object" || Array.isArray(featureSemantics)) {
+            fail(`${where}: featureSemantics must be an object`);
+        }
+        if (!Number.isInteger(featureSemantics.code) || featureSemantics.code < 0 || featureSemantics.code > 255) {
+            fail(`${where}: featureSemantics.code must be an integer 0..255`);
+        }
+        if (!Number.isInteger(featureSemantics.irVersion) || featureSemantics.irVersion < 1 ||
+                featureSemantics.irVersion > 0xffff) {
+            fail(`${where}: featureSemantics.irVersion must be an integer 1..65535`);
+        }
     }
     const storage = profile.storage ?? {};
     const values = {

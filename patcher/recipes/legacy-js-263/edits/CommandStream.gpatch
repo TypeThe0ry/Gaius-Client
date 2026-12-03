@@ -1,0 +1,73 @@
+gaius-source-patch 2
+base e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+result d84046e97b929c2a21c12d3b41ac277d65c19ea621b8018ff7516769fa9f43b4
+@@ 0 0
++package dev.gaius.gpu.webgpu;
+@@ 1 0
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.util.function.IntConsumer;
+=0 1
++/** Compact integer command encoder used by the WebGPU command-stream ABI. */
++public final class CommandStream {
++    public static final int PASS_BEGIN=GpuCommandStreamLayout.PASS_BEGIN, PASS_END=GpuCommandStreamLayout.PASS_END,
++            PIPELINE=GpuCommandStreamLayout.PIPELINE, BIND_GROUP=GpuCommandStreamLayout.BIND_GROUP,
++            VERTEX=GpuCommandStreamLayout.VERTEX, INDEX=GpuCommandStreamLayout.INDEX,
++            SCISSOR=GpuCommandStreamLayout.SCISSOR, DRAW=GpuCommandStreamLayout.DRAW,
++            DRAW_INDEXED=GpuCommandStreamLayout.DRAW_INDEXED, DRAW_INDIRECT=GpuCommandStreamLayout.DRAW_INDIRECT,
++            WRITE_BUFFER=GpuCommandStreamLayout.WRITE_BUFFER, FENCE=GpuCommandStreamLayout.FENCE,
++            VIEWPORT=GpuCommandStreamLayout.VIEWPORT, DRAW_WITH_OFFSETS=GpuCommandStreamLayout.DRAW_WITH_OFFSETS,
++            DRAW_INDEXED_WITH_OFFSETS=GpuCommandStreamLayout.DRAW_INDEXED_WITH_OFFSETS,
++            DRAW_INDEXED_INDIRECT_WITH_OFFSETS=GpuCommandStreamLayout.DRAW_INDEXED_INDIRECT_WITH_OFFSETS,
++            PASS_SUSPEND=GpuCommandStreamLayout.PASS_SUSPEND, PASS_RESUME=GpuCommandStreamLayout.PASS_RESUME,
++            SUBMIT=GpuCommandStreamLayout.SUBMIT;
++    public static final int CAPACITY_WORDS = GpuCommandStreamLayout.CAPACITY_WORDS;
++    private final int[] words = new int[CAPACITY_WORDS];
++    private final ByteBuffer linear = ByteBuffer.allocateDirect(CAPACITY_WORDS * Integer.BYTES).order(ByteOrder.LITTLE_ENDIAN);
++    private int size;
++    private IntConsumer flush = ignored -> { };
++    public void setFlush(IntConsumer flush) { this.flush = flush == null ? ignored -> { } : flush; }
++    public void clear() { size = 0; linear.clear(); }
++    public int size() { return size; }
++    public int[] words() { return words; }
++    public void op(int opcode) { put(opcode); put(0); }
++    private void header(int opcode, int payload) { put(opcode); put(payload); }
++    public void put(int value) {
++        if (linear.remaining() < 4) { flush.accept(size); if (size != 0) clear(); }
++        if (size == words.length) throw new IllegalStateException("command stream flush did not make room");
++        words[size++] = value;
++        linear.putInt(value);
++    }
++    public ByteBuffer linearBytes() { return linear.duplicate().flip(); }
++    public void passBegin(int colors) { header(PASS_BEGIN,1); put(colors); }
++    public void passEnd() { header(PASS_END,0); }
++    public void pipeline(int handle) { header(PIPELINE,1); put(handle); }
++    public void bindGroup(int group, int handle, int count, int o0, int o1, int o2, int o3) { header(BIND_GROUP,7); put(group); put(handle); put(count); put(o0); put(o1); put(o2); put(o3); }
++    public void draw(int vc, int ic, int fv, int fi) { header(DRAW,4); put(vc); put(ic); put(fv); put(fi); }
++    public void setVertex(int slot, int handle, int offset, int length) { header(VERTEX,4); put(slot); put(handle); put(offset); put(length); }
++    public void setIndex(int handle, boolean wide, int offset) { header(INDEX,3); put(handle); put(wide ? 1 : 0); put(offset); }
++    public void scissor(int x, int y, int w, int h) { header(SCISSOR,4); put(x); put(y); put(w); put(h); }
++    public void viewport(int x, int y, double width, double height, double minDepth, double maxDepth) {
++        header(VIEWPORT,10); put(x); put(y); put((int)Double.doubleToRawLongBits(width));
++        put((int)(Double.doubleToRawLongBits(width) >>> 32)); put((int)Double.doubleToRawLongBits(height));
++        put((int)(Double.doubleToRawLongBits(height) >>> 32)); put((int)Double.doubleToRawLongBits(minDepth));
++        put((int)(Double.doubleToRawLongBits(minDepth) >>> 32)); put((int)Double.doubleToRawLongBits(maxDepth));
++        put((int)(Double.doubleToRawLongBits(maxDepth) >>> 32));
++    }
++    public void drawIndexed(int ic, int inst, int first, int base, int firstInst) { header(DRAW_INDEXED,5); put(ic); put(inst); put(first); put(base); put(firstInst); }
++    public void drawIndirect(int handle, int offset, int count) { header(DRAW_INDIRECT,3); put(handle); put(offset); put(count); }
++    public void drawWithOffsets(int group, int count, int o0, int o1, int o2, int o3, int vc, int ic, int fv, int fi) {
++        header(DRAW_WITH_OFFSETS,10); put(group); put(count); put(o0); put(o1); put(o2); put(o3); put(vc); put(ic); put(fv); put(fi);
++    }
++    public void drawIndexedWithOffsets(int group, int count, int o0, int o1, int o2, int o3, int ic, int inst, int first, int base, int firstInst) {
++        header(DRAW_INDEXED_WITH_OFFSETS,11); put(group); put(count); put(o0); put(o1); put(o2); put(o3); put(ic); put(inst); put(first); put(base); put(firstInst);
++    }
++    public void drawIndexedIndirectWithOffsets(int group, int count, int o0, int o1, int o2, int o3, int buffer, int offset, int drawCount) {
++        header(DRAW_INDEXED_INDIRECT_WITH_OFFSETS,9); put(group); put(count); put(o0); put(o1); put(o2); put(o3); put(buffer); put(offset); put(drawCount);
++    }
++    public void passSuspend() { header(PASS_SUSPEND,0); }
++    public void passResume() { header(PASS_RESUME,0); }
++    public void writeBuffer(int handle, int offset, int address, int size) { header(WRITE_BUFFER,4); put(handle); put(offset); put(address); put(size); }
++    public void fence(int id, int resultAddress) { header(FENCE,2); put(id); put(resultAddress); }
++}
+=0 1

@@ -10,6 +10,25 @@ when hashing or deciding whether to run a kernel.
 a vanilla Java algorithm. It still requires a profile approval and honours the runtime gate.
 Noise is a dependency of mesher and worldgen, so a noise refusal disables both dependants.
 
+Kernel declarations may specify an exact `profiles` list. A scoped family is absent from
+other profiles' locks and tables; an omitted list preserves the existing all-profile behavior.
+The `features` family applies only to 26.3 and depends on `worldgen`. FEATURES still uses
+the worldgen module and transport, but both family approvals are required for its jobs.
+Its class inventory is extracted from Rust `mirror-of` annotations, checked against the
+real named jar, and expanded to every declared method by `ClassHasher --list-methods`.
+Regenerate identities before the ordinary lock/review/table flow:
+
+```sh
+node port/scripts/features-kernel/mirror-classes.mjs --profile 26.3 --check
+node port/scripts/features-kernel/mirror-methods.mjs
+node port/scripts/features-kernel/mirror-methods.mjs --check
+node --test port/scripts/features-mirror.test.mjs
+```
+
+This expansion never changes approvals or writes bytecode hashes into the manifest.
+The exact additive approval and unchanged-profile evidence are recorded in
+`port/native/reviews/features-lock-entry.json`.
+
 ## Offline commands
 
 Use the locally remapped `port/work/<profile>/client-named.jar`, Node and a JDK that can
@@ -95,3 +114,20 @@ digests, shows that every pre-existing method hash is unchanged and only ore met
 pins the ore method set, the named jar hashes and the independent ASM oracle fixtures, and
 documents that `ore` stays disabled by default (`PROFILE_DEFAULT_OFF`) in every profile. It does
 not approve enabling the family.
+
+## Public export
+
+Run `python3 -I patcher/tools/local-metadata.py kernel --work "$WORK" --out "$METADATA"`
+from the public source root. `$WORK` is the external directory of verified official clients.
+It contains all three profiles for the merged TOML, including the locally remapped
+`1.21.11/client-named.jar` and its official mappings. An optional `--profile` limits the
+locks written. Set `GAIUS_LOCAL_METADATA_DIR` to `$METADATA` for downstream commands.
+The private checkout continues to consume its reviewed files.
+
+`watch-selection.json` stores the project's class selections as zero-based positions in
+lexicographically sorted `.class` ZIP entry names. Each named class catalog is pinned by
+SHA-256 over the LF-terminated list. Every selected class contributes all declared methods,
+including private, abstract, synthetic, constructors and static initializers. The generator
+merges identical signatures across profiles and preserves historical TOML ordering, including
+the earlier ore group. When reviewing selections for a different catalog, recompute positions
+against that catalog and review the resulting manifest and lock changes independently.

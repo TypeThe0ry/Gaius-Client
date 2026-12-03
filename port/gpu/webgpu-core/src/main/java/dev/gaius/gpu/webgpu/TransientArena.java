@@ -280,7 +280,7 @@ public final class TransientArena {
             int start = block.dirtyStart & ~3;
             int end = Math.min(block.size, (block.dirtyEnd + 3) & ~3);
             if (this.device != null) {
-                WebGpuGlue.upload(block.buffer.handle, start, window(block, start, end - start));
+                WebGpuGlue.uploadQueued(block.buffer.handle, start, window(block, start, end - start));
             }
             this.uploadedBytes += end - start;
             this.uploadCalls++;

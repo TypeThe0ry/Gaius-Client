@@ -4,5 +4,6 @@
 #  - VanillaPackResources is no longer a PackResources; the pack body moved to
 #    FixedPathPackResources, which java/ here overrides with the browser-archive
 #    implementation (the vanilla holder stays).
-com/mojang/blaze3d/opengl/VertexArrayCache.java
-net/minecraft/server/packs/VanillaPackResources.java
+# These canonical overrides may already be absent from a source export.
+? com/mojang/blaze3d/opengl/VertexArrayCache.java
+? net/minecraft/server/packs/VanillaPackResources.java

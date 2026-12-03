@@ -13,6 +13,11 @@ export const serialize = (value) => JSON.stringify(value, null, 2) + "\n";
 export const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 export const methodKey = (method) => `${method.kernel}|${method.owner}|${method.name}|${method.descriptor}`;
 const signatureKey = (method) => `${method.kernel}|${method.owner}|${method.name}`;
+const validProfiles = (profiles) => Array.isArray(profiles) && profiles.length > 0
+    && profiles.every((profile) => typeof profile === "string" && PROFILE_ID.test(profile))
+    && new Set(profiles).size === profiles.length;
+export const profileKernels = (manifest, profile) => manifest.kernels.filter((kernel) =>
+    kernel.profiles === undefined || kernel.profiles.includes(profile.id));
 
 export function loadManifest(path) {
     const manifest = {kernels: [], methods: []};
@@ -38,7 +43,8 @@ export function loadManifest(path) {
     for (const kernel of manifest.kernels) {
         if (!/^[a-z][a-z0-9-]*$/u.test(kernel.name) || names.has(kernel.name)
                 || !Array.isArray(kernel.dependencies) || typeof kernel.rationale !== "string"
-                || typeof kernel.mirrorsVanilla !== "boolean") throw new Error("Invalid kernel declaration");
+                || typeof kernel.mirrorsVanilla !== "boolean"
+                || kernel.profiles !== undefined && !validProfiles(kernel.profiles)) throw new Error("Invalid kernel declaration");
         names.add(kernel.name);
     }
     for (const kernel of manifest.kernels) {
@@ -56,6 +62,10 @@ export function loadManifest(path) {
                 || method.profiles.some((profile) => !PROFILE_ID.test(profile))
                 || new Set(method.profiles).size !== method.profiles.length) throw new Error(`Invalid mirror: ${methodKey(method)}`);
         if (identities.has(methodKey(method))) throw new Error(`Duplicate mirror: ${methodKey(method)}`);
+        const kernel = manifest.kernels.find((kernel) => kernel.name === method.kernel);
+        if (kernel.profiles && method.profiles.some((profile) => !kernel.profiles.includes(profile))) {
+            throw new Error(`Mirror outside kernel profiles: ${methodKey(method)}`);
+        }
         identities.add(methodKey(method));
     }
     return manifest;
@@ -71,14 +81,24 @@ export function loadProfiles(root) {
 
 export function inspectMethods(jar, methods, javaHome, options = {}) {
     const unique = [...new Set(methods.map((method) => `${method.owner}\t${method.name}\t${method.descriptor}`))];
+    const records = inspectJar(jar, unique.join("\n") + "\n", javaHome, options);
+    return new Map(records.map((method) => [`${method.owner}|${method.name}|${method.descriptor}`, method]));
+}
+
+// Enumerate declared methods from class files, including private/synthetic bodies and initializers.
+export function inspectClasses(jar, owners, javaHome, options = {}) {
+    return inspectJar(jar, [...new Set(owners)].join("\n") + "\n", javaHome, options, true);
+}
+
+function inspectJar(jar, input, javaHome, options, list = false) {
     const java = javaHome ? join(javaHome, "bin", process.platform === "win32" ? "java.exe" : "java") : "java";
     const heap = options.javaHeap ?? process.env.GAIUS_KERNELMIRROR_JAVA_HEAP ?? "3g";
     if (!/^[1-9]\d*[mg]$/u.test(heap)) throw new Error("Invalid kernelmirror Java heap");
-    const records = JSON.parse(execFileSync(java, [`-Xmx${heap}`, join(TOOL, "ClassHasher.java"), jar], {
-        input: unique.join("\n") + "\n", encoding: "utf8", maxBuffer: 32 * 1024 * 1024,
+    return JSON.parse(execFileSync(java, [`-Xmx${heap}`, join(TOOL, "ClassHasher.java"),
+        ...(list ? ["--list-methods"] : []), jar], {
+        input, encoding: "utf8", maxBuffer: 32 * 1024 * 1024,
         timeout: options.timeout, env: options.env,
     }));
-    return new Map(records.map((method) => [`${method.owner}|${method.name}|${method.descriptor}`, method]));
 }
 
 export function computeLock(root, profile, manifest, options = {}) {
@@ -87,7 +107,7 @@ export function computeLock(root, profile, manifest, options = {}) {
     const methods = manifest.methods.filter((method) => method.profiles.includes(profile.id))
         .sort((left, right) => methodKey(left).localeCompare(methodKey(right), "en"));
     const inspected = inspectMethods(jar, methods, options.javaHome, options);
-    const kernels = [...manifest.kernels].sort((left, right) => left.name.localeCompare(right.name, "en"));
+    const kernels = profileKernels(manifest, profile).sort((left, right) => left.name.localeCompare(right.name, "en"));
     const declarations = methods.map(({kernel, owner, name, descriptor}) => ({kernel, owner, name, descriptor}));
     return {
         schemaVersion: 1, normalization: NORMALIZATION, profile: profile.id,
@@ -183,7 +203,8 @@ export function enableTable(profile, manifest, baselineText, current, error = nu
         } catch (failure) { error = failure.message; }
     }
     const kernels = {};
-    for (const kernel of manifest.kernels) {
+    const declarations = profileKernels(manifest, profile);
+    for (const kernel of declarations) {
         const reasons = [];
         if (!verified) reasons.push("UNVERIFIED_LOCK");
         if (!current) reasons.push(error ?? "MISSING_JAR");
@@ -191,13 +212,24 @@ export function enableTable(profile, manifest, baselineText, current, error = nu
         if (comparison) reasons.push(...(comparison.kernels[kernel.name]?.reasons ?? ["UNLOCKED_KERNEL"]));
         kernels[kernel.name] = {enabled: reasons.length === 0, reasons};
     }
-    disableDependencies(kernels, manifest.kernels);
+    disableDependencies(kernels, declarations);
     return {schemaVersion: 1, profile: profile.id, kernels};
 }
 
+export function metadataPath(root, logical) {
+    const configured = process.env.GAIUS_LOCAL_METADATA_DIR;
+    if (!configured) return join(root, logical);
+    const path = resolve(configured, logical);
+    const pins = JSON.parse(readFileSync(join(root, "patcher/local-metadata.lock"), "utf8"));
+    if (!Object.hasOwn(pins, logical) || sha256(readFileSync(path)) !== pins[logical]) {
+        throw new Error(`Unverified local metadata: ${logical}`);
+    }
+    return path;
+}
+
 export function evaluateProfile(root, profile, options = {}) {
-    const manifest = options.manifest ?? loadManifest(join(root, "port/native/kernel-mirror.toml"));
-    const path = join(root, "port/mc/profiles", profile.id, "kernel-mirror.lock");
+    const manifest = options.manifest ?? loadManifest(metadataPath(root, "port/native/kernel-mirror.toml"));
+    const path = metadataPath(root, `port/mc/profiles/${profile.id}/kernel-mirror.lock`);
     const baselineText = existsSync(path) ? readFileSync(path, "utf8") : null;
     let current = null;
     let error = null;
@@ -207,14 +239,14 @@ export function evaluateProfile(root, profile, options = {}) {
 }
 
 export function reviewedTable(root, profile) {
-    const manifest = loadManifest(join(root, "port/native/kernel-mirror.toml"));
-    const path = join(root, "port/mc/profiles", profile.id, "kernel-mirror.lock");
+    const manifest = loadManifest(metadataPath(root, "port/native/kernel-mirror.toml"));
+    const path = metadataPath(root, `port/mc/profiles/${profile.id}/kernel-mirror.lock`);
     const text = existsSync(path) ? readFileSync(path, "utf8") : null;
     let baseline = null;
     try { baseline = text ? validateLock(JSON.parse(text)) : null; } catch { baseline = null; }
     const locked = new Map((baseline?.methods ?? []).map((method) => [methodKey(method), method]));
     const current = baseline ? {...baseline, kernelSemantics: profile.kernelSemantics,
-        kernels: [...manifest.kernels].sort((left, right) => left.name.localeCompare(right.name, "en")),
+        kernels: profileKernels(manifest, profile).sort((left, right) => left.name.localeCompare(right.name, "en")),
         methods: manifest.methods.filter((method) => method.profiles.includes(profile.id)).map((method) => ({
             kernel: method.kernel, owner: method.owner, name: method.name, descriptor: method.descriptor,
             targetHash: locked.get(methodKey(method))?.targetHash ?? null,
@@ -227,7 +259,7 @@ function main() {
     const mode = args.shift() ?? "generate";
     const options = {};
     const operands = [];
-    const values = new Set(["--root", "--profile", "--out-dir", "--work", "--java-home", "--java-heap", "--jar"]);
+    const values = new Set(["--root", "--profile", "--out-dir", "--work", "--java-home", "--java-heap", "--jar", "--manifest"]);
     for (let index = 0; index < args.length; index++) {
         const argument = args[index];
         const key = argument.slice(2).replace(/-([a-z])/gu, (_, character) => character.toUpperCase());
@@ -244,13 +276,19 @@ function main() {
     options.javaHome ??= process.env.GAIUS_JAVA_HOME ?? process.env.JAVA_HOME;
     if (mode === "diff") {
         if (operands.length !== 2) throw new Error("diff needs two locks or profile IDs");
-        const read = (operand) => validateLock(JSON.parse(readFileSync(existsSync(operand) ? operand
-            : join(root, "port/mc/profiles", operand, "kernel-mirror.lock"), "utf8")));
+        const read = (operand) => {
+            if (!existsSync(operand) && !PROFILE_ID.test(operand)) throw new Error(`Missing lock: ${operand}`);
+            const path = existsSync(operand) ? operand : metadataPath(root, `port/mc/profiles/${operand}/kernel-mirror.lock`);
+            return validateLock(JSON.parse(readFileSync(path, "utf8")));
+        };
         console.log(serialize(diffLocks(read(operands[0]), read(operands[1]))).trimEnd());
         return;
     }
     if (!["generate", "gate", "table"].includes(mode) || operands.length) throw new Error("Expected generate, gate, table or diff");
-    const manifest = loadManifest(join(root, "port/native/kernel-mirror.toml"));
+    if (options.manifest && (mode !== "generate" || !options.outDir)) {
+        throw new Error("--manifest requires generate and --out-dir");
+    }
+    const manifest = loadManifest(options.manifest ?? metadataPath(root, "port/native/kernel-mirror.toml"));
     const profiles = loadProfiles(root).filter((profile) => !options.profile || profile.id === options.profile);
     if (!profiles.length) throw new Error(`Unknown profile ${options.profile}`);
     if (mode === "table") {

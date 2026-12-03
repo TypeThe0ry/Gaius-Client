@@ -10,7 +10,7 @@
 #
 # usage: build-wasm-shader-toolchain.sh [--work DIR] [--out DIR] [--dist DIR]
 #                                       [--emsdk DIR] [--jobs N] [--force]
-#                                       [--prebuilt DIR]
+#                                       [--prebuilt DIR | --jsdefault-26.3 LOCKED_ZIP]
 #   --work DIR   sources and build trees (default port/target/shader-toolchain).
 #                Keep it short on Windows: CMake object paths below it exceed
 #                MAX_PATH otherwise.
@@ -26,6 +26,11 @@
 #                the pinned sources and emscripten and whose files must match
 #                its sha256 values (no emsdk needed; the loader always comes
 #                from this checkout)
+#
+#   --jsdefault-26.3 LOCKED_ZIP  reproduce the shader package of the legacy 26.3
+#                jsdefault receipt. Take the loader from the published ZIP and
+#                compile the modules in a fresh directory under --work. If set,
+#                --out must name a new directory. Other profiles use the default ABI.
 #
 # Artifacts (all five are needed at runtime, see the loader):
 #   gaius-shaderc.js   gaius-shaderc.wasm   emscripten glue + module of shaderc
@@ -44,6 +49,8 @@ out=""
 dist=""
 emsdk="${GAIUS_EMSDK:-}"
 jobs=""
+jsdefault_zip=""
+loader="$toolchain_dir/loader/gaius-shader-toolchain.js"
 force=false
 prebuilt="${GAIUS_SHADER_TOOLCHAIN_PREBUILT:-}"
 while [[ $# -gt 0 ]]; do
@@ -55,12 +62,33 @@ while [[ $# -gt 0 ]]; do
     --jobs) jobs="$2"; shift 2 ;;
     --force) force=true; shift ;;
     --prebuilt) prebuilt="$2"; shift 2 ;;
+    --jsdefault-26.3) jsdefault_zip="${2:?missing locked ZIP}"; shift 2 ;;
     *)
       echo "build-wasm-shader-toolchain: unknown argument $1" >&2
       exit 2
       ;;
   esac
 done
+if [[ -n "$jsdefault_zip" ]]; then
+  if [[ -n "$prebuilt" ]]; then
+    echo "--jsdefault-26.3 requires a source build; unset GAIUS_SHADER_TOOLCHAIN_PREBUILT and omit --prebuilt" >&2
+    exit 2
+  fi
+  mkdir -p "$work"
+  work="$(cd "$work" && mktemp -d "$PWD/jsdefault-26.3.XXXXXXXX")"
+  cp -- "$jsdefault_zip" "$work/locked.zip"
+  (cd "$work" && echo '4fdf284544ae79aa49531d6a0b5a4485c41cf6baad8af28e358301fca91d735c  locked.zip' | sha256sum -c -)
+  loader="$work/gaius-shader-toolchain.js"
+  unzip -p "$work/locked.zip" gaius-shader-toolchain.js >"$loader"
+  destination="${out:-$work/out}"
+  if [[ -e "$destination" || -L "$destination" ]]; then
+    echo "--jsdefault-26.3 output already exists: $destination" >&2
+    exit 1
+  fi
+  mkdir -p "$(dirname "$destination")"
+  out="$(mktemp -d "$(dirname "$destination")/.jsdefault-26.3.XXXXXXXX")"
+  trap 'rm -rf -- "$out"' EXIT
+fi
 out="${out:-$work/out}"
 src="$work/src"
 build="$work/build"
@@ -155,35 +183,63 @@ build_modules() {
   python_for_cmake="${EMSDK_PYTHON:-$(command -v python3 || command -v python)}"
 
   # ---- sources -------------------------------------------------------------------
-  # fetch_source DIR URL COMMIT: a shallow checkout of exactly COMMIT (verified
-  # through git, so the tree is content-addressed by the pinned commit id).
-  fetch_source() {
-    local dir="$1" url="$2" commit="$3"
+  local lock="$root/patcher/toolchain.lock" archives="$work/source-archives"
+  # shellcheck source=version-profile.sh
+  source "$root/port/scripts/version-profile.sh"
+  if [[ "$(gaius_sha256_file "$toolchain_dir/pins.env")" != "$(jq -er '.wasm.shader.pinsSha256' "$lock")" ]]; then
+    echo "Shader pins.env SHA-256 mismatch against toolchain.lock" >&2
+    exit 1
+  fi
+  fetch_source() (
+    local dir="$1" key="$2" repository="$3" commit="$4"
+    local pin url bytes sha archive stage input
     if [[ -d "$dir/.git" ]] && [[ "$(git -C "$dir" rev-parse HEAD 2>/dev/null)" == "$commit" ]] \
         && git -C "$dir" diff --quiet HEAD 2>/dev/null; then
       return 0
     fi
-    if [[ "${GAIUS_BUILD_OFFLINE:-false}" == "true" ]]; then
+    pin=$(jq -ec --arg key "$key" '.wasm.shader.sourceArchives[$key]' "$lock")
+    url=$(jq -er '.url' <<<"$pin")
+    bytes=$(jq -er '.bytes | select(type == "number" and . > 0 and floor == .)' <<<"$pin")
+    sha=$(jq -er '.sha256 | select(test("^[0-9a-f]{64}$"))' <<<"$pin")
+    repository=${repository#https://github.com/}
+    if [[ ! $repository =~ ^[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+\.git$ || ! $commit =~ ^[0-9a-f]{40}$ || \
+        "$url" != "https://codeload.github.com/${repository%.git}/tar.gz/$commit" ]]; then
+      echo "Shader source URL does not match the pinned repository and commit: $key" >&2
+      return 1
+    fi
+    archive="$archives/$key-$commit.tar.gz"
+    if [[ ! -f "$archive" && ( "${GAIUS_BUILD_OFFLINE:-false}" == "true" || "${GAIUS_SHADER_SOURCE_ONLINE:-false}" != "true" ) ]]; then
       echo "build-wasm-shader-toolchain: missing offline source $dir at $commit" >&2
-      echo "Provide a verified prebuilt toolchain or populate the pinned source cache first." >&2
-      exit 1
+      echo "Use verified prebuilts or cached sources. Set GAIUS_SHADER_SOURCE_ONLINE=true to fetch locked source archives." >&2
+      return 1
     fi
-    echo "Fetching $url@$commit"
-    rm -rf "$dir"
-    mkdir -p "$dir"
-    git -C "$dir" init -q
-    git -C "$dir" -c core.longpaths=true fetch -q --depth 1 "$url" "$commit"
-    git -C "$dir" -c core.longpaths=true -c advice.detachedHead=false checkout -q FETCH_HEAD
-    if [[ "$(git -C "$dir" rev-parse HEAD)" != "$commit" ]]; then
-      echo "build-wasm-shader-toolchain: $dir is not at $commit" >&2
-      exit 1
+    mkdir -p -- "$archives" "$(dirname -- "$dir")"
+    stage=$(mktemp -d "$work/.source.XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    input=$archive
+    if [[ ! -f "$archive" ]]; then
+      echo "Fetching $url"
+      input="$stage/source.tar.gz"
+      curl --disable --fail --silent --show-error --location --max-redirs 0 --proto '=https' \
+        --connect-timeout 15 --speed-limit 1024 --speed-time 45 --retry 2 --max-filesize "$bytes" \
+        --output "$input" -- "$url"
     fi
-  }
-  fetch_source "$src/shaderc" "$GAIUS_ST_SHADERC_URL" "$GAIUS_ST_SHADERC_COMMIT"
-  fetch_source "$src/shaderc/third_party/glslang" "$GAIUS_ST_GLSLANG_URL" "$GAIUS_ST_GLSLANG_COMMIT"
-  fetch_source "$src/shaderc/third_party/spirv-tools" "$GAIUS_ST_SPIRV_TOOLS_URL" "$GAIUS_ST_SPIRV_TOOLS_COMMIT"
-  fetch_source "$src/shaderc/third_party/spirv-headers" "$GAIUS_ST_SPIRV_HEADERS_URL" "$GAIUS_ST_SPIRV_HEADERS_COMMIT"
-  fetch_source "$src/SPIRV-Cross" "$GAIUS_ST_SPIRV_CROSS_URL" "$GAIUS_ST_SPIRV_CROSS_COMMIT"
+    if [[ "$(wc -c < "$input" | tr -d '[:space:]')" != "$bytes" || "$(gaius_sha256_file "$input")" != "$sha" ]]; then
+      echo "Shader source size or SHA-256 mismatch: $key" >&2
+      return 1
+    fi
+    mkdir -- "$stage/tree"
+    tar -xzf "$input" --strip-components=1 --no-same-owner -C "$stage/tree"
+    [[ -f "$stage/tree/CMakeLists.txt" ]] || { echo "Unexpected shader source archive layout: $key" >&2; return 1; }
+    if [[ "$input" != "$archive" ]]; then mv -- "$input" "$archive"; fi
+    rm -rf -- "$dir"
+    mv -- "$stage/tree" "$dir"
+  )
+  fetch_source "$src/shaderc" SHADERC "$GAIUS_ST_SHADERC_URL" "$GAIUS_ST_SHADERC_COMMIT"
+  fetch_source "$src/shaderc/third_party/glslang" GLSLANG "$GAIUS_ST_GLSLANG_URL" "$GAIUS_ST_GLSLANG_COMMIT"
+  fetch_source "$src/shaderc/third_party/spirv-tools" SPIRV_TOOLS "$GAIUS_ST_SPIRV_TOOLS_URL" "$GAIUS_ST_SPIRV_TOOLS_COMMIT"
+  fetch_source "$src/shaderc/third_party/spirv-headers" SPIRV_HEADERS "$GAIUS_ST_SPIRV_HEADERS_URL" "$GAIUS_ST_SPIRV_HEADERS_COMMIT"
+  fetch_source "$src/SPIRV-Cross" SPIRV_CROSS "$GAIUS_ST_SPIRV_CROSS_URL" "$GAIUS_ST_SPIRV_CROSS_COMMIT"
 
   join_exports() {
     local list="" name
@@ -200,6 +256,17 @@ build_modules() {
     -sALLOW_MEMORY_GROWTH=1
     "-sEXPORTED_RUNTIME_METHODS=UTF8ToString,stringToUTF8,lengthBytesUTF8,HEAPU8,HEAPU32,HEAP32,addFunction,removeFunction"
   )
+  if [[ -n "$jsdefault_zip" ]]; then
+    # Earlier shaderc builds lacked this export. The two historical Emscripten
+    # wrappers use Windows line endings, including when reproduced on Linux.
+    local index
+    for index in "${!shaderc_exports[@]}"; do
+      if [[ "${shaderc_exports[index]}" == shaderc_compile_options_set_auto_map_locations ]]; then
+        unset 'shaderc_exports[index]'
+      fi
+    done
+    common_link+=(--output-eol windows)
+  fi
   stamp_input="$(cat "$toolchain_dir/pins.env"; printf '%s\n' "build-wasm-shader-toolchain-v1" "${spvc_exports[*]}" "${shaderc_exports[*]}" "${common_link[*]}")"
   stamp="$(printf '%s' "$stamp_input" | sha256sum | cut -d' ' -f1)"
   ninja_jobs=()
@@ -313,6 +380,9 @@ use_prebuilt() {
 
 if [[ -n "$prebuilt" ]]; then
   use_prebuilt "$prebuilt"
+  if [[ ! -f "$loader" && -f "$prebuilt/gaius-shader-toolchain.js" ]]; then
+    loader="$prebuilt/gaius-shader-toolchain.js"
+  fi
 else
   build_modules
 fi
@@ -324,7 +394,7 @@ for artifact in "${module_files[@]}"; do
   fi
   cp "$module_dir/$artifact" "$out/$artifact"
 done
-cp "$toolchain_dir/loader/gaius-shader-toolchain.js" "$out/gaius-shader-toolchain.js"
+cp "$loader" "$out/gaius-shader-toolchain.js"
 
 describe() {
   local file="$out/$1"
@@ -339,7 +409,7 @@ describe() {
     "$GAIUS_ST_SHADERC_COMMIT" "$GAIUS_ST_GLSLANG_COMMIT" "$GAIUS_ST_SPIRV_TOOLS_COMMIT"
   printf '    "spirv-headers": "%s",\n    "spirv-cross": "%s"\n  },\n' \
     "$GAIUS_ST_SPIRV_HEADERS_COMMIT" "$GAIUS_ST_SPIRV_CROSS_COMMIT"
-  if [[ -n "$module_shaderc_exports" ]]; then
+  if [[ -n "$module_shaderc_exports" && -z "$jsdefault_zip" ]]; then
     printf '  "exports": {\n    "shaderc": "%s",\n    "spvc": "%s"\n  },\n' \
       "$module_shaderc_exports" "$module_spvc_exports"
   fi
@@ -350,6 +420,15 @@ describe() {
   describe gaius-spvc.js; printf ',\n'
   describe gaius-spvc.wasm; printf '\n  }\n}\n'
 } >"$out/gaius-shader-toolchain.json"
+
+if [[ -n "$jsdefault_zip" ]]; then
+  # The receipt pins this manifest, which in turn binds the five payload hashes.
+  (cd "$out" && echo '3faf4ae9eb0bf5b2d937759f89c3879e743a486cfc6bad4c625dcefecdbc4d3f  gaius-shader-toolchain.json' | sha256sum -c -)
+  mv -nT -- "$out" "$destination"
+  [[ ! -d "$out" ]] || { echo "output appeared during build: $destination" >&2; exit 1; }
+  trap - EXIT
+  out="$destination"
+fi
 
 if [[ -n "$dist" ]]; then
   mkdir -p "$dist"

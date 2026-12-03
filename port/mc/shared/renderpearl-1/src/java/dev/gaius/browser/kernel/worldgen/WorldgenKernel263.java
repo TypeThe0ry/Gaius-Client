@@ -198,7 +198,8 @@ public final class WorldgenKernel263 {
             return future;
         }
         try {
-            BrowserWorldgenKernel.submitTerrain(slot.key, pos.x(), pos.z(), BrowserWorldgenKernel.FLAG_SURFACE, beard,
+            int flags = BrowserWorldgenKernel.FLAG_SURFACE | BrowserWorldgenKernel.FLAG_COMPACT_INDICES;
+            BrowserWorldgenKernel.submitTerrain(slot.key, pos.x(), pos.z(), flags, beard,
                     ring,
                     // The result object holds fresh typed arrays (worldgen-kernel.js flatten), so it can
                     // be read later on a Java thread instead of inside the JS callback.
@@ -212,6 +213,8 @@ public final class WorldgenKernel263 {
                             BrowserWorldgenKernel.disable("terrain result rejected: " + e);
                             ticket.fallback("decode-failure");
                             return;
+                        } finally {
+                            BrowserWorldgenKernel.releaseChunk(result);
                         }
                         ticket.prefetch(() -> CompletableFuture.supplyAsync(() -> {
                             LevelChunkSection[] built;
@@ -222,6 +225,7 @@ public final class WorldgenKernel263 {
                                 slot.failed = true;
                                 BrowserWorldgenKernel.noteHostFallback("terrain", "decode-failure");
                                 BrowserWorldgenKernel.disable("terrain result install failed: " + e);
+                                data.clear();
                                 return null;
                             }
                             WorldgenKernelHooks263 hooks = (WorldgenKernelHooks263) (Object) generator;
@@ -237,6 +241,8 @@ public final class WorldgenKernel263 {
                                 data.commit(chunk, built);
                                 hooks.gaius$generateCarvers(chunk, blender, noiseChunk, randomState,
                                         biomeManager, carverBiomeRegion, settings.materialRule().value());
+                            } finally {
+                                data.clear();
                             }
                             return chunk;
                         }, Util.backgroundExecutor().forName("buildTerrain"))
@@ -516,9 +522,20 @@ public final class WorldgenKernel263 {
         BlockState[] palette;
         short[] indices;
         byte[] uniform;
+        boolean compactIndices;
         int[] worldSurface;
         int[] oceanFloor;
         int[] post;
+
+        void clear() {
+            paletteOffsets = null;
+            palette = null;
+            indices = null;
+            uniform = null;
+            worldSurface = null;
+            oceanFloor = null;
+            post = null;
+        }
 
         static TerrainData fromVanilla(ChunkAccess source) {
             TerrainData d = new TerrainData();
@@ -563,13 +580,15 @@ public final class WorldgenKernel263 {
             d.paletteOffsets = BrowserWorldgenKernel.chunkInts(result, "paletteOffsets");
             int[] ids = BrowserWorldgenKernel.chunkInts(result, "palettes");
             d.indices = BrowserWorldgenKernel.chunkIndices(result);
+            d.compactIndices = BrowserWorldgenKernel.chunkInt(result, "compactIndices") != 0;
             d.uniform = BrowserWorldgenKernel.chunkBytes(result, "uniform");
             d.worldSurface = BrowserWorldgenKernel.chunkInts(result, "worldSurface");
             d.oceanFloor = BrowserWorldgenKernel.chunkInts(result, "oceanFloor");
             d.post = BrowserWorldgenKernel.chunkInts(result, "postProcessing");
             if (d.paletteOffsets == null || ids == null || d.worldSurface == null || d.oceanFloor == null
                     || d.post == null || d.paletteOffsets.length != d.sectionCount + 1
-                    || d.indices.length != d.sectionCount * 4096 || d.uniform.length != d.sectionCount
+                    || d.uniform.length != d.sectionCount
+                    || (!d.compactIndices && d.indices.length != d.sectionCount * 4096)
                     || d.worldSurface.length != 256 || d.oceanFloor.length != 256) {
                 throw new IllegalStateException("kernel chunk arrays have unexpected sizes");
             }
@@ -580,18 +599,29 @@ public final class WorldgenKernel263 {
                     throw new IllegalStateException("unknown block state id " + ids[i]);
                 }
             }
+            int indexOffset = 0;
             for (int s = 0; s < d.sectionCount; s++) {
                 int size = d.paletteOffsets[s + 1] - d.paletteOffsets[s];
                 if (size <= 0) {
                     throw new IllegalStateException("empty section palette");
                 }
                 if (d.uniform[s] == 0) {
-                    for (int i = s * 4096, end = i + 4096; i < end; i++) {
+                    int end = indexOffset + 4096;
+                    if (end > d.indices.length) {
+                        throw new IllegalStateException("truncated section indices");
+                    }
+                    for (int i = indexOffset; i < end; i++) {
                         if ((d.indices[i] & 0xFFFF) >= size) {
                             throw new IllegalStateException("palette index out of range");
                         }
                     }
                 }
+                if (!d.compactIndices || d.uniform[s] == 0) {
+                    indexOffset += 4096;
+                }
+            }
+            if (indexOffset != d.indices.length) {
+                throw new IllegalStateException("unexpected trailing section indices");
             }
             return d;
         }
@@ -605,16 +635,21 @@ public final class WorldgenKernel263 {
          */
         LevelChunkSection[] buildSections(ChunkAccess chunk) {
             LevelChunkSection[] built = new LevelChunkSection[sectionCount];
+            int indexOffset = 0;
             for (int s = 0; s < sectionCount; s++) {
                 int base = paletteOffsets[s];
                 int size = paletteOffsets[s + 1] - base;
                 boolean isUniform = uniform[s] != 0;
+                int offset = indexOffset;
+                if (!compactIndices || !isUniform) {
+                    indexOffset += 4096;
+                }
                 if (isUniform && palette[base].isAir()) {
                     continue;
                 }
                 LevelChunkSection old = chunk.getSection(s);
                 PalettedContainer<BlockState> states =
-                        GaiusKernelSections.container(palette, base, size, indices, s * 4096, isUniform);
+                        GaiusKernelSections.container(palette, base, size, indices, offset, isUniform);
                 if (states != null) {
                     built[s] = new LevelChunkSection(states, old.getBiomes());
                     continue;
@@ -630,7 +665,6 @@ public final class WorldgenKernel263 {
                         }
                     }
                 } else {
-                    int offset = s * 4096;
                     for (int i = 0; i < 4096; i++) {
                         BlockState state = palette[base + (indices[offset + i] & 0xFFFF)];
                         section.setBlockState(i & 15, i >>> 8, (i >>> 4) & 15, state, false);

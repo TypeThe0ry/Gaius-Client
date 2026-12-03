@@ -6,32 +6,45 @@ config="$root/port/config.json"
 source "$root/port/scripts/version-profile.sh"
 gaius_load_version_profile "$root"
 gaius_select_java_home
-version="$(jq -er '.mavenVersion' "$config")"
+version="$(jq -er '.mavenVersion | strings | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' "$config")"
 tools="$root/port/work/tools"
 archive="$tools/apache-maven-$version-bin.tar.gz"
 home="$tools/apache-maven-$version"
-url="https://archive.apache.org/dist/maven/maven-3/$version/binaries/apache-maven-$version-bin.tar.gz"
 
 mkdir -p "$tools"
 if [[ ! -x "$home/bin/mvn" ]]; then
-  if [[ "${GAIUS_MAVEN_OFFLINE:-false}" == "true" ]]; then
+  if [[ "${GAIUS_MAVEN_OFFLINE:-false}" == "true" || "${GAIUS_BUILD_OFFLINE:-false}" == "true" ]]; then
     echo "Missing offline Maven toolchain: $home" >&2
     echo "Install Maven $version in port/work/tools before running an offline build." >&2
     exit 1
   fi
-  if [[ ! -f "$archive" ]]; then
-    curl -fL --retry 3 -o "$archive.part" "$url"
-    curl -fsSL -o "$archive.sha512" "$url.sha512"
-    mv "$archive.part" "$archive"
-  fi
-
-  expected="$(awk '{print $1}' "$archive.sha512")"
-  actual="$(shasum -a 512 "$archive" | awk '{print $1}')"
-  if [[ "$actual" != "$expected" ]]; then
-    echo "Apache Maven SHA-512 mismatch" >&2
-    exit 1
-  fi
-  tar -xzf "$archive" -C "$tools"
+  (
+    lock="$root/patcher/toolchain.lock"
+    pin=$(jq -ec --arg version "$version" --arg file "${archive##*/}" '
+      .maven | select(.version == $version and .file == $file)
+    ' "$lock") || { echo "No toolchain.lock entry for Maven $version" >&2; exit 1; }
+    expected=$(jq -er '.sha256 | strings | select(test("^[0-9a-f]{64}$"))' <<<"$pin")
+    if [[ ! -f "$archive" ]]; then
+      url=$(jq -er '.url | strings' <<<"$pin")
+      if [[ "$url" != "https://archive.apache.org/dist/maven/maven-3/$version/binaries/${archive##*/}" ]]; then
+        echo 'Refusing an unexpected Maven archive URL' >&2
+        exit 1
+      fi
+      temporary=$(mktemp "$tools/.maven-download.XXXXXXXX")
+      trap 'rm -f -- "$temporary"' EXIT
+      curl --disable --globoff --proto '=https' --location --max-redirs 0 \
+        --fail --silent --show-error --retry 3 --output "$temporary" -- "$url"
+      if [[ $(gaius_sha256_file "$temporary") != "$expected" ]]; then
+        echo 'Apache Maven SHA-256 mismatch against toolchain.lock' >&2
+        exit 1
+      fi
+      mv -- "$temporary" "$archive"
+    elif [[ $(gaius_sha256_file "$archive") != "$expected" ]]; then
+      echo 'Apache Maven SHA-256 mismatch against toolchain.lock' >&2
+      exit 1
+    fi
+    tar -xzf "$archive" -C "$tools"
+  )
 fi
 
 exec "$home/bin/mvn" "$@"

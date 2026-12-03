@@ -1,0 +1,6 @@
+gaius-source-patch 2
+base 242d08483d0ad4de47893e3699534a3a240cf0a78d54dc65b5668882c72e0d46
+result f5a713641995b1d0c023e01bb3449071651b3a985439e0fab83a61a35fb655ba
+@@ 93 0
++        PatchRegistry.run("RenderExtract.patchPrimitiveDrawRecords", "REQUIRED js wasmgc >=26.3",
++                () -> dev.gaius.tools.patches.render.ExtractDrawPatches.apply(jar, root));

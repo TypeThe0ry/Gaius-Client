@@ -870,8 +870,8 @@ public final class NetworkPatches {
         writeComputeFrames(node, output);
     }
 
-    /** Adds the Eagler pre-Minecraft handshake to the shared connection initializer. */
-    public static void patchEaglerConnectionInitializer(String jar, Path output, Path pingerOutput) throws IOException {
+    /** Adds the WebSocket pre-Minecraft handshake to the shared connection initializer. */
+    public static void patchWebSocketConnectionInitializer(String jar, Path output, Path pingerOutput) throws IOException {
         String owner = "net/minecraft/network/Connection$1";
         ClassNode node = Files.exists(output) ? read(output) : read(jar, owner + ".class");
         MethodNode init = find(node, "initChannel", "(Lio/netty/channel/Channel;)V");
@@ -892,24 +892,24 @@ public final class NetworkPatches {
             init.instructions.insert(call, insert);
             init.maxStack = Math.max(init.maxStack, 4);
             writeComputeFrames(node, output);
-            skipEaglerVanillaStatusPing(jar, pingerOutput);
+            skipWebSocketVanillaStatusPing(jar, pingerOutput);
             return;
         }
         throw new IOException("Connection initializer no longer configures the packet handler");
     }
 
-    private static void skipEaglerVanillaStatusPing(String jar, Path output) throws IOException {
+    private static void skipWebSocketVanillaStatusPing(String jar, Path output) throws IOException {
         String serverData = "net/minecraft/client/multiplayer/ServerData";
         ClassNode node = read(jar, "net/minecraft/client/multiplayer/ServerStatusPinger.class");
         MethodNode ping = find(node, "pingServer", "(L" + serverData
                 + ";Ljava/lang/Runnable;Ljava/lang/Runnable;Lnet/minecraft/server/network/EventLoopGroupHolder;)V");
         LabelNode vanilla = new LabelNode();
         InsnList code = new InsnList();
-        code.add(new LdcInsnNode("eagler"));
         code.add(new VarInsnNode(Opcodes.ALOAD, 1));
         code.add(new FieldInsnNode(Opcodes.GETFIELD, serverData, "gaiusProtocol", "Ljava/lang/String;"));
-        code.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, "java/lang/String", "equals",
-                "(Ljava/lang/Object;)Z", false));
+        code.add(new MethodInsnNode(Opcodes.INVOKESTATIC,
+                "dev/gaius/browser/transport/TransportKind", "isDirectWebSocket",
+                "(Ljava/lang/String;)Z", false));
         code.add(new JumpInsnNode(Opcodes.IFEQ, vanilla));
         code.add(new VarInsnNode(Opcodes.ALOAD, 1));
         code.add(new FieldInsnNode(Opcodes.GETSTATIC, serverData + "$State", "UNREACHABLE",
@@ -2114,7 +2114,7 @@ public final class NetworkPatches {
         boolean hasSession = loginClass.methods.stream().anyMatch(m -> m.name.equals("<init>")
                 && m.desc.equals(sessionCtor));
         MethodNode loginFactory = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
-                "gaiusEaglerLoginFinished", "(Lcom/mojang/authlib/GameProfile;)L" + loginOwner + ";", null, null);
+                "gaiusWebSocketLoginFinished", "(Lcom/mojang/authlib/GameProfile;)L" + loginOwner + ";", null, null);
         loginFactory.instructions.add(new TypeInsnNode(Opcodes.NEW, loginOwner));
         loginFactory.instructions.add(new InsnNode(Opcodes.DUP));
         loginFactory.instructions.add(new VarInsnNode(Opcodes.ALOAD, 0));

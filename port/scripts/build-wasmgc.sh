@@ -287,7 +287,8 @@ refresh_gaius_languages() {
   mkdir -p "$target"
   for source in "$root/port/src/main/resources/assets/gaius/lang/"*.json; do
     locale="${source##*/}"
-    cp -- "$source" "$target/$locale"
+    # Cached languages can retain read-only modes from a source snapshot.
+    cp --remove-destination -- "$source" "$target/$locale"
     if [[ "$role" == client ]]; then
       printf 'assets/gaius/lang/%s\n' "$locale" >>"$list"
     fi
@@ -295,6 +296,51 @@ refresh_gaius_languages() {
   if [[ "$role" == client ]]; then
     LC_ALL=C sort -u -o "$list" "$list"
   fi
+}
+
+# The language manager reads the selectable languages from the vanilla pack's
+# pack.mcmeta before it loads the saved options.txt language. The shared JS
+# resource root may predate this file, so stage the official metadata and keep
+# only the locales this pack carries.
+stage_gaius_pack_meta() {
+  local resources="$1"
+  local list="$resources/dev/gaius/browser/minecraft-resources.txt"
+  local target="$resources/pack.mcmeta"
+  local asset_index_id asset_index hash source temporary
+  asset_index_id="$(jq -er '.assetIndex.id // .assets' "$work/version.json" 2>/dev/null | tr -d '\r\n' || true)"
+  asset_index="$work/assets/indexes/${asset_index_id}.json"
+  if [[ -z "$asset_index_id" || ! -f "$asset_index" ]]; then
+    echo "Missing asset index; cannot stage browser pack.mcmeta" >&2
+    exit 1
+  fi
+  hash="$(jq -r '.objects["pack.mcmeta"].hash // ""' "$asset_index" | tr -d '\r\n')"
+  source="$work/assets/objects/${hash:0:2}/$hash"
+  if [[ -z "$hash" ]]; then
+    echo "Missing pack.mcmeta in the browser asset index" >&2
+    exit 1
+  fi
+  if [[ ! -f "$source" || "$(gaius_sha1_file "$source")" != "$hash" ]]; then
+    if [[ "${GAIUS_ASSETS_OFFLINE:-false}" == "true" ]]; then
+      echo "Missing or invalid offline browser asset: pack.mcmeta" >&2
+      exit 1
+    fi
+    mkdir -p "$(dirname "$source")"
+    temporary="$source.part"
+    gaius_mojang_curl "https://resources.download.minecraft.net/${hash:0:2}/$hash" \
+      --http1.1 --retry 5 --retry-delay 1 -o "$temporary"
+    if [[ "$(gaius_sha1_file "$temporary")" != "$hash" ]]; then
+      rm -f "$temporary"
+      echo "SHA-1 mismatch for browser asset pack.mcmeta" >&2
+      exit 1
+    fi
+    mv "$temporary" "$source"
+  fi
+  mkdir -p "$(dirname "$target")"
+  jq --argjson locales '["en_us","zh_cn","es_es","zh_tw","zh_hk","es_mx","ja_jp","ko_kr","fr_fr","de_de","ru_ru","pt_br"]' \
+    '{language: (.language | with_entries(select(.key as $key | $locales | index($key))))}' \
+    "$source" >"$target"
+  printf 'pack.mcmeta\n' >>"$list"
+  LC_ALL=C sort -u -o "$list" "$list"
 }
 
 if [[ "$role" == client ]]; then
@@ -306,6 +352,7 @@ if [[ "$role" == client ]]; then
   cp -R "$resource_root/generated-resources" "$build_root/generated-resources"
   # The copied resource root can come from an older build than the current language files.
   refresh_gaius_languages "$build_root/generated-resources"
+  stage_gaius_pack_meta "$build_root/generated-resources"
   for font_definition in \
     assets/minecraft/font/include/unifont.json \
     assets/minecraft/font/include/unifont_pua.json; do
@@ -587,7 +634,7 @@ if [[ "$role" == client && "${GAIUS_SKIP_KERNELS:-}" != "1" ]]; then
   # not decode like the Java decoder (port/native/golden/png/check.py), which then decodes it. The
   # site builder switches it on when the dist has gaius-png.wasm; without it the Java decoder runs.
   png_target="${CARGO_TARGET_DIR:-$root/port/native/target}/wasm-png"
-  if CARGO_TARGET_DIR="$png_target" cargo build --manifest-path "$root/port/native/Cargo.toml" \
+  if CARGO_TARGET_DIR="$png_target" "$root/port/scripts/run-python.sh" "$root/port/native/cargo-wasm.py" build --manifest-path "$root/port/native/Cargo.toml" \
       --release --offline --locked --target wasm32-unknown-unknown -p gaius-png-wasm --lib \
       && [[ -s "$png_target/wasm32-unknown-unknown/release/gaius_png_wasm.wasm" ]]; then
     stage_arguments+=(--png "$png_target/wasm32-unknown-unknown/release/gaius_png_wasm.wasm")

@@ -36,6 +36,8 @@
     biomes: 0x0402,
     terrain: 0x0403,
     surface: 0x0404,
+    load_features: 0x0406,
+    features: 0x0407,
   });
   const FLAG_SURFACE = 1;
   const FLAG_BIOMES = 2;
@@ -73,13 +75,19 @@
   }
 
   // FNV-1a 64 of the IR bytes, as an unsigned BigInt (the generator reference hash).
+  // Uses exact 32-bit unsigned arithmetic for 0x100000001b3 = (1 << 40) + 0x1b3:
+  // max intermediate product is 0xffffffff * 0x1b3 < 2^41 << 2^53.
   function fnv1a64(bytes) {
-    let h = FNV_OFFSET;
+    let hi = 0xcbf29ce4;
+    let lo = 0x84222325;
     for (let i = 0; i < bytes.length; i++) {
-      h ^= BigInt(bytes[i]);
-      h = (h * FNV_PRIME) & MASK64;
+      lo = (lo ^ bytes[i]) >>> 0;
+      const loProd = lo * 0x1b3;
+      const carry = Math.floor(loProd / 0x100000000);
+      hi = (hi * 0x1b3 + ((lo << 8) >>> 0) + carry) >>> 0;
+      lo = loProd >>> 0;
     }
-    return h;
+    return (BigInt(hi) << 32n) | BigInt(lo);
   }
 
   function toBytes(value) {
@@ -158,6 +166,60 @@
     view.setUint32(at, ring.length, true);
     for (let i = 0; i < ring.length; i++) view.setUint32(at + 4 + 4 * i, ring[i] >>> 0, true);
     return at + 4 + 4 * ring.length;
+  }
+
+  // FEATURES jobs use the same generator-reference framing as terrain, but the IR is a GFIR
+  // image and is cached independently by the wasm worker.  These frames always use a transferable
+  // ArrayBuffer: a SharedArrayBuffer cannot cross the Worker boundary by transfer.
+  function featureFrame(kind, jobId, gen, inline, bodyLength, writeBody) {
+    const irLength = inline ? gen.ir.length : 0;
+    const bodyAt = pad(24 + irLength, 8);
+    const payloadLength = bodyAt + bodyLength;
+    const buffer = new ArrayBuffer(HEADER_LEN + payloadLength);
+    const view = new DataView(buffer);
+    view.setUint32(0, JOB_MAGIC, true);
+    view.setUint16(4, ABI_VERSION, true);
+    view.setUint16(6, kind, true);
+    view.setUint32(8, jobId >>> 0, true);
+    view.setUint32(12, payloadLength, true);
+    const payload = new DataView(buffer, HEADER_LEN);
+    payload.setUint32(0, gen.key, true);
+    payload.setUint32(4, inline ? 1 : 0, true);
+    payload.setBigUint64(8, gen.hash, true);
+    payload.setUint32(16, irLength, true);
+    payload.setUint32(20, 0, true);
+    if (inline) new Uint8Array(buffer, HEADER_LEN + 24, irLength).set(gen.ir);
+    writeBody(payload, bodyAt);
+    return buffer;
+  }
+
+  function encodeLoadFeatures(gen, jobId) {
+    return featureFrame(KINDS.load_features, jobId, gen, true, 0, () => {});
+  }
+
+  function encodeFeatures(gen, frameBytes, jobId, mode, inline) {
+    const bytes = toBytes(frameBytes);
+    const chosenMode = mode === undefined ? 0 : mode | 0;
+    if (chosenMode < 0 || chosenMode > 2) throw new RangeError("features mode must be 0..2");
+    return featureFrame(KINDS.features, jobId, gen, inline, 8 + bytes.length, (view, at) => {
+      view.setUint8(at, chosenMode);
+      view.setUint8(at + 1, 0);
+      view.setUint8(at + 2, 0);
+      view.setUint8(at + 3, 0);
+      view.setUint32(at + 4, bytes.length, true);
+      new Uint8Array(view.buffer, view.byteOffset + at + 8, bytes.length).set(bytes);
+    });
+  }
+
+  function readRaw(buffer, jobId) {
+    const r = readResult(buffer, jobId);
+    return new Uint8Array(buffer, r.offset, r.length).slice().buffer;
+  }
+
+  // Zero-copy view into the transferred result buffer for callers that copy straight into Wasm/Java.
+  function readRawView(buffer, jobId) {
+    const r = readResult(buffer, jobId);
+    return new Int8Array(buffer, r.offset, r.length);
   }
 
   function encodeLoad(gen, jobId, options) {
@@ -304,7 +366,8 @@
   }
 
   function isGeneratorMissing(error) {
-    return !!error && typeof error.message === "string" && error.message.indexOf(MISSING_PREFIX) >= 0;
+    return !!error && typeof error.message === "string" &&
+      (error.message.indexOf(MISSING_PREFIX) >= 0 || error.message.indexOf("features-missing:") >= 0);
   }
 
   let nextJobId = 0;
@@ -319,6 +382,9 @@
   async function submit(pool, gen, kindName, encode, opts) {
     if (!global.GaiusKernelMirror || !global.GaiusKernelMirror.enabled("worldgen")) {
       throw Object.assign(new Error("NEEDS_VANILLA: worldgen mirror is disabled"), {code: "needs-vanilla"});
+    }
+    if (kindName === "features" && !global.GaiusKernelMirror.enabled("features")) {
+      throw Object.assign(new Error("NEEDS_VANILLA: FEATURES mirror is disabled"), {code: "needs-vanilla"});
     }
     const jobId = takeJobId();
     const inline = gen.inlineLeft > 0;
@@ -350,6 +416,27 @@
     return readChunk(result, jobId);
   }
 
+  async function features(pool, gen, frameBytes, mode, opts) {
+    const submitted = await submit(pool, gen, "features",
+      (id, inline) => encodeFeatures(gen, frameBytes, id, mode, inline), opts);
+    return readRaw(submitted.result, submitted.jobId);
+  }
+
+  async function featuresView(pool, gen, frameBytes, mode, opts) {
+    const submitted = await submit(pool, gen, "features",
+      (id, inline) => encodeFeatures(gen, frameBytes, id, mode, inline), opts);
+    return readRawView(submitted.result, submitted.jobId);
+  }
+
+  async function loadFeatures(pool, gen, opts) {
+    if (!global.GaiusKernelMirror || !global.GaiusKernelMirror.enabled("worldgen")
+        || !global.GaiusKernelMirror.enabled("features")) {
+      throw Object.assign(new Error("NEEDS_VANILLA: FEATURES mirror is disabled"), {code: "needs-vanilla"});
+    }
+    const jobId = takeJobId();
+    return readRaw(await pool.submit("load_features", encodeLoadFeatures(gen, jobId), opts), jobId);
+  }
+
   async function load(pool, gen, options, opts) {
     if (!global.GaiusKernelMirror || !global.GaiusKernelMirror.enabled("worldgen")) {
       throw Object.assign(new Error("NEEDS_VANILLA: worldgen mirror is disabled"), {code: "needs-vanilla"});
@@ -361,8 +448,8 @@
   global.GaiusWorldgenJob = Object.freeze({
     ABI_VERSION, KINDS, FLAG_SURFACE, FLAG_BIOMES, FLAG_RING_BIOMES,
     simdSupported, pickModule, compileModule, fnv1a64, generator,
-    encodeLoad, encodeBiomes, encodeTerrain, encodeSurface,
-    readResult, readLoadInfo, readBiomes, readChunk, sectionState, isGeneratorMissing,
-    load, biomes, terrain, surface,
+    encodeLoad, encodeLoadFeatures, encodeFeatures, encodeBiomes, encodeTerrain, encodeSurface,
+    readResult, readRaw, readRawView, readLoadInfo, readBiomes, readChunk, sectionState, isGeneratorMissing,
+    load, loadFeatures, features, featuresView, biomes, terrain, surface,
   });
 })(typeof globalThis !== "undefined" ? globalThis : self);

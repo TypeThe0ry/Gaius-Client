@@ -404,7 +404,9 @@ impl<'a, H: SurfaceHost> SurfaceRun<'a, H> {
                         1.0,
                         0.0,
                     );
-                    let factory = program.gradient_randoms[c as usize].as_ref().expect("gradient random");
+                    let Some(factory) = program.gradient_randoms.get(c as usize).and_then(Option::as_ref) else {
+                        return false;
+                    };
                     let mut random = factory.at(self.ctx.block_x, y, self.ctx.block_z);
                     (random.next_float() as f64) < probability
                 }
@@ -538,7 +540,11 @@ impl<'a, H: SurfaceHost> SurfaceRun<'a, H> {
                 let (bx, by, bz) = (self.ctx.block_x, self.ctx.block_y, self.ctx.block_z);
                 let index = self.expected.index_of_block(bx, by, bz);
                 let density = match index {
-                    Some(i) => self.ores[rule as usize].as_ref().expect("ore vein buffers").density[i],
+                    Some(i) => self
+                        .ores
+                        .get(rule as usize)
+                        .and_then(Option::as_ref)
+                        .map_or(0.0, |v| v.density[i]),
                     None => self.host.value(density_node, bx, by, bz),
                 };
                 if density <= 0.0 {
@@ -549,7 +555,11 @@ impl<'a, H: SurfaceHost> SurfaceRun<'a, H> {
                     return None;
                 }
                 let richness = match index {
-                    Some(i) => self.ores[rule as usize].as_ref().expect("ore vein buffers").richness[i],
+                    Some(i) => self
+                        .ores
+                        .get(rule as usize)
+                        .and_then(Option::as_ref)
+                        .map_or(0.0, |v| v.richness[i]),
                     None => self.host.value(richness_node, bx, by, bz),
                 };
                 if random.next_float() < richness && self.host.value(*filler_gap, bx, by, bz) < 0.0 {

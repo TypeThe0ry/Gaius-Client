@@ -29,7 +29,7 @@ rustup target list --installed 2>/dev/null | grep -qx "$TARGET" \
 
 (cd "$NATIVE" && CARGO_TARGET_DIR="$TARGET_DIR" \
     CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+simd128" \
-    cargo build --offline --locked --profile release-size --target "$TARGET" -p gaius-shaderxlat-wasm)
+    "$NATIVE/../scripts/run-python.sh" "$NATIVE/cargo-wasm.py" build --offline --locked --profile release-size --target "$TARGET" -p gaius-shaderxlat-wasm)
 module="$TARGET_DIR/$TARGET/release-size/gaius_shaderxlat_wasm.wasm"
 [[ -s "$module" ]] || { echo "build-translator: no $module" >&2; exit 1; }
 if [[ -n "$OUT" ]]; then

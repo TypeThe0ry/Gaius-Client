@@ -1,0 +1,366 @@
+gaius-source-patch 2
+base d6b793a85e25a01aaa63aeb5edadff2e9a54e4f1ed4a3f8183ca472219557d4e
+result d0412018e78e63cca54e48ed128161226d33ba8e92da932d68a6d2d9231fa0bc
+@@ 2 1
+@@ 5 1
+@@ 19 1
+@@ 30 4
+@@ 59 2
+@@ 76 2
+@@ 102 1
+@@ 197 36
+@@ 375 1
++            int chunkLength = Math.min(
+@@ 378 15
+~386 12
+~382 20
+~383 20
+~384 20
++            if (!sendSocket(socketId, chunk)) {
+@@ 434 4
++        openSocket(socketId, host(remote), port(remote));
+@@ 448 7
+@@ 475 30
+@@ 591 29
+@@ 848 1
+@@ 853 2
+@@ 1090 1
++            const directPluginMissTtlMs = 30 * 1000;
+@@ 1308 2
++            return {url: url, token: token, priority: priority, name: name, direct: false,
+@@ 1586 7
+@@ 1606 25
+@@ 1671 13
+@@ 1687 10
++            const recordedAt = state.directPluginMisses.get(
++              directPluginCacheKey(entry, candidate)
+=1100 1
++            if (!Number.isFinite(recordedAt) || now - recordedAt > directPluginMissTtlMs) {
+=2322 1
+=141 1
+~1693 12
+=2421 1
+@@ 1704 2
+@@ 1708 4
++            state.directPluginMisses.delete(directPluginCacheKey(entry, candidate));
+@@ 1895 4
++            const immediate = appendRelayCandidates(entry, bridgeUrls([], entry));
++            const immediateProbes = probeRelayCandidates(entry, immediate);
+@@ 1902 1
+@@ 1912 1
+@@ 2077 2
+@@ 2089 23
+=1965 1
++            if (!candidate || candidate.direct) return null;
++            const nodes = state.stats.relayNodes;
++            let record = nodes[candidate.url];
+=1210 2
++                name: candidate.name,
++                priority: candidate.priority,
++                attempts: 0,
++                successes: 0,
++                failures: 0,
++                lastAttemptAt: 0,
+=1215 1
++                lastFailureAt: 0,
++                lastError: null,
++                lastPreflightAt: 0,
++                lastPreflightError: null,
++                availableConnections: null,
++                targetConnectTimeoutMs: null,
++                targetAffinityMs: null,
++                targetActiveConnections: 0,
++                targetRecentlyReachable: false,
++                targetAttestation: false
+=1219 1
++              nodes[candidate.url] = record;
+@@ 2113 3
+=1202 1
+@@ 2117 6
+@@ 2124 0
++            function recordRelayNodeAttempt(candidate) {
+=1731 1
+=1240 1
++            record.attempts++;
++            record.lastAttemptAt = Date.now();
+=141 1
++            function recordRelayNodeSuccess(entry, candidate) {
+=1731 1
+=1240 1
++            record.successes++;
++            record.lastSuccessAt = Date.now();
++            record.lastError = null;
++            state.stats.relayNodeSuccesses++;
++            acquireTargetRelayLease(entry, candidate);
+=141 1
++            function recordRelayNodeFailure(candidate, message) {
+=1731 1
+=1240 1
++            record.failures++;
++            record.lastFailureAt = Date.now();
++            record.lastError = String(message || 'RelayNode connection failed').slice(0, 240);
++            state.stats.relayNodeFailures++;
+=141 1
+@@ 2169 1
++            // Keep a UUID alias only while it is unambiguous. Offline browser
++            // profiles may share the deterministic UUID, so profile lookup
++            // always prefers the composite UUID+username key.
+@@ 2283 1
+@@ 2285 6
+@@ 2299 2
+@@ 2463 1
++              // A throttled event loop can make this retry run after the deadline
++              // even though an earlier-due Worker registration timer is already
++              // queued behind it. Yield one macrotask turn before the final check
++              // so expired registration work can publish its MessagePort first.
++              // This does not extend the claim window or permit repeated grace
++              // turns: the next empty check fails closed.
+@@ 2596 1
++            // Mark the entry closed before asking the browser to close the socket.  Some
++            // WebSocket implementations can deliver `onclose` reentrantly; the error path
++            // must own retirement exactly once rather than racing that callback and marking
++            // the entry disposed before the shared retire helper can schedule its finalizer.
+@@ 2609 1
++            // Reuse the identity-checked remote-close retirement path so an onerror/fail
++            // without a later Java tick still wakes the bounded Java channel cleanup.
+@@ 2647 1
++            function queueControl(entry, message, target, closeAfterSend, generation) {
+@@ 2653 2
++              generation
+@@ 2660 43
+=1647 1
++            const raw = String(globalThis.__gaiusLinkBridgeUrl || '').trim();
++            if (!raw || !candidate) return;
+=1269 1
++              const accepted = new URL(raw, location.href);
++              if (accepted.protocol === 'http:') accepted.protocol = 'ws:';
++              if (accepted.protocol === 'https:') accepted.protocol = 'wss:';
++              if (accepted.pathname === '' || accepted.pathname === '/' ||
++                  accepted.pathname === '/health' || accepted.pathname === '/relay-node/v1') {
++                accepted.pathname = '/tunnel';
+=738 1
++              accepted.hash = '';
++              accepted.search = '';
++              if (candidate.url === accepted.href) globalThis.__gaiusLinkBridgeFailed = true;
+@@ 2705 166
++            function openRemoteCandidate(entry) {
+@@ 2873 2
++            if ((!upcoming || !upcoming.direct) && !entry.relaySelectionReady) {
+@@ 2886 1
++            if (entry.candidateIndex >= entry.candidates.length) {
+@@ 2900 3
++            const candidate = entry.candidates[entry.candidateIndex++];
++            // Portable and Worker entry points do not necessarily execute the
++            // launcher bootstrap. Explicit bridge/relay/registry links must
++            // still receive the same user confirmation before a WebSocket or
++            // URL token is sent to an external origin.
++            const pageParams = new URLSearchParams(location.search || '');
++            const explicitRelayLink = pageParams.getAll('bridge').concat(
++              pageParams.getAll('relay'), pageParams.getAll('relayRegistry')
++            ).some(function(value) { return String(value || '').trim() && value !== '0'; });
++            let externalExplicitRelay = false;
++            if (!candidate.direct && explicitRelayLink) {
+=2182 1
++                const candidateUrl = new URL(candidate.url, location.href);
++                const host = String(candidateUrl.hostname || '').toLowerCase();
++                externalExplicitRelay = candidateUrl.origin !== location.origin &&
++                  host !== 'localhost' && !host.endsWith('.localhost') &&
++                  !/^127[.][0-9]+[.][0-9]+[.][0-9]+$/.test(host) && host !== '::1';
+~1281 14
++                externalExplicitRelay = true;
+=738 1
+=141 1
++            if (externalExplicitRelay &&
+@@ 2910 2
++            if (candidate.direct && directPluginWasRecentlyUnavailable(entry, candidate)) {
+@@ 2933 18
+@@ 2952 1
+~1937 12
+=2636 1
++              candidate.direct ? 'direct-websocket-start' : 'relay-websocket-start',
+~3158 14
+=1100 1
+@@ 2954 3
+@@ 2958 33
++              ws = new WebSocket(candidate.url);
+@@ 2992 9
+@@ 3004 1
++                markAcceptedLinkRelayFailed(candidate);
+@@ 3013 1
++            // Keep the Blob fallback ordered even when arrayBuffer() completion is
++            // asynchronous.  Standard browsers use ArrayBuffer because of the
++            // binaryType assignment above; this chain is only for implementations
++            // that still surface binary WebSocket messages as Blob instances.
+@@ 3016 10
+@@ 3033 6
+@@ 3044 1
+@@ 3049 1
++                markAcceptedLinkRelayFailed(candidate);
+@@ 3056 30
++            armCandidateTimeout(
++              candidate.direct ? 800 : relayTunnelConnectTimeout(candidate)
+=1100 1
+@@ 3088 4
+=1937 1
+=1904 1
++                candidate.direct ? 'direct-websocket-open' : 'relay-websocket-open',
+~3158 16
+=1424 1
+=3101 1
++                armCandidateTimeout(relayTunnelConnectTimeout(candidate));
+@@ 3093 12
+@@ 3121 6
++              queueControl(entry, control, ws, false, generation);
+@@ 3131 4
+@@ 3137 8
+@@ 3146 2
+@@ 3185 2
++                    if (!candidate.direct && message.protocolTable !== undefined &&
+@@ 3190 1
+@@ 3198 3
++                    if ((!candidate.direct && !attestationPresent) ||
++                        (attestationPresent && !attestationMatches)) {
+@@ 3202 1
+@@ 3209 1
++                        markAcceptedLinkRelayFailed(candidate);
+@@ 3217 5
+@@ 3229 5
+@@ 3236 1
+@@ 3238 10
++                    else recordRelayNodeSuccess(entry, candidate);
+@@ 3249 2
+@@ 3258 1
+~1361 16
+@@ 3261 1
+@@ 3276 1
++                // WebSocket message events are ordered, but Blob conversion
++                // completion is not a wire-order guarantee.  Serialize only this
++                // compatibility path; ArrayBuffer messages remain on the hot path.
+@@ 3302 5
+@@ 3308 15
+@@ 3328 1
+@@ 3332 5
+@@ 3346 1
++                  markAcceptedLinkRelayFailed(candidate);
+@@ 3379 5
++            state.open = function(id, host, port) {
+@@ 3424 1
+@@ 3481 2
+@@ 3503 2
+@@ 3508 8
+@@ 3517 1
++            // A gaius-local hostname is also used as the public relay address
++            // in an Open to LAN invite. Claim a MessagePort only when this
++            // page actually owns the matching Worker generation; a joining
++            // browser must continue through the relay instead of waiting for
++            // a port that can only exist in the host page.
+@@ 3539 1
++            // The startup server-<session> channel is the worker's local
++            // MessagePort and must remain local. Only the explicit
++            // lan-server-<session> channel used by Open to LAN is relay-backed.
+@@ 3543 1
+@@ 3552 1
+@@ 3554 18
++            const directUrl = relayOnly ? null : directPluginUrl(entry.host);
+@@ 3575 9
+=3586 1
+=385 1
+@@ 3585 2
+@@ 3589 3
+@@ 3601 1
++              : Math.ceil(source.byteLength / maximumOutboundBytesPerTurn);
+@@ 3604 1
++              // Keep the ByteBuf in Netty's outbound buffer. Java retries after the browser
++              // queue drains; failing this call must never remove protocol bytes silently.
+@@ 3611 2
++            if (source.byteLength === 0) {
++              entry.outbound.push(new Uint8Array(0));
+@@ 3741 1
++            // Lightweight defaults keep source-level bridge harnesses operational. The TeaVM
++            // constructor immediately replaces these with the bounded scheduler below.
++            state.scheduleEventLoopGapProbe = function() {};
++            state.stopEventLoopGapProbeIfIdle = function() {};
++            state.startHighWatermark = function() {};
++            state.finishHighWatermark = function() {};
+=4696 1
+=2268 1
++            state.finishHighWatermark(entry);
+~4715 12
+=1249 1
++              state.stats.inboundQueuedBytes - entry.inboundBytes - entry.pendingInboundBytes
+=1100 1
+~4719 12
+~4720 12
+~4722 12
+~4441 12
+~4442 12
+~4725 12
+~4738 12
+=1066 1
++            const fallbackInboundQueueFrames = 4096;
++            function fallbackInboundFrameCount(entry) {
+~4216 12
+=141 1
+=5063 1
+=2536 1
++            const bytes = buffer instanceof ArrayBuffer
+~5067 14
+~5068 14
++            if (fallbackInboundFrameCount(entry) >= fallbackInboundQueueFrames) {
+~5070 14
+=2425 1
+=141 1
++            entry.inbound.push(bytes);
++            entry.inboundBytes += bytes.byteLength;
++            state.stats.inboundQueuedBytes += bytes.byteLength;
+~5108 12
++            state.stats.receivedBytes += bytes.byteLength;
+=1066 1
+=5131 1
+=3594 1
++            if (!entry || entry.inboundHead >= entry.inbound.length) return null;
+=2420 1
+~5153 12
+~5154 12
+~4715 12
+=1249 1
+~5157 14
+=1100 1
+~5135 12
+=4719 2
+=141 1
+~5205 12
+=1066 1
++            state.recordPumpTelemetry = function() {};
++            state.recordDecodedSliceScheduled = function() {};
++            state.finishDecodedSliceScheduled = function() {};
++            state.recordDecodedPacketQueueScheduled = function() {};
++            state.recordInlineDecodedPacketScheduled = function() {};
+=5443 1
+=3594 1
++            return !!entry && entry.inboundHead < entry.inbound.length;
+=1066 1
+=5448 1
+=3594 1
+~5450 12
+~5451 14
+=1066 1
+@@ 3939 1
++            function queueControl(entry, message, target, closeAfterSend, generation) {
+@@ 3962 1
+@@ 4014 1
+@@ 4639 1
++                const byteLength = Math.min(maximumInboundSliceBytes, remaining);
+@@ 5505 2
++    @JSBody(params = {"id", "host", "port"}, script = """
++            globalThis.__gaiusNettyBridge.open(id, host, port);
+@@ 5508 9
++    private static native void openSocket(int id, String host, int port);
+@@ 5523 10
+@@ 5537 34
+@@ 5599 8
+@@ 5614 22
+@@ 5638 46
+@@ 5712 4
+@@ 5721 1
++    private static native double monotonicMillis();

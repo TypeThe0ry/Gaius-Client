@@ -4,11 +4,14 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -98,7 +101,7 @@ public final class ExtRefs {
         System.err.println("usage: ExtRefs usage --profile ID --release N --client JAR --libraries TSV"
                 + " [--write LOCK | --check LOCK | --print]\n"
                 + "       ExtRefs jdk --profile ID --release N --client JAR --libraries TSV --classlib ROOT..."
-                + " [--target js|wasmgc] [--releases N,M] [--patched JAR] [--known JSON] [--strict]\n"
+                + " [--target js|wasmgc] [--releases N,M] [--patched JAR] [--known PATH] [--strict]\n"
                 + "       ExtRefs apilock --jar LIBRARY_JAR (--write LOCK --coordinate C --range R"
                 + " --verified COORDINATE --origin TEXT --classes DIR... | --check LOCK [--version V])\n"
                 + "       ExtRefs apilock --matches RANGE --version V");
@@ -962,8 +965,8 @@ public final class ExtRefs {
             }
         }
         releases.sort(null);
-        Map<String, String> known = options.get("known") == null ? Map.of()
-                : KnownIssues.load(Path.of(options.get("known")));
+        KnownIssues known = options.get("known") == null ? new KnownIssues(Set.of(), Set.of(), profile)
+                : KnownIssues.load(Path.of(options.get("known")), profile);
         List<Root> classlibRoots = new ArrayList<>();
         try (Libraries libraries = Libraries.load(Path.of(options.require("libraries")));
                 Root client = Root.open(Path.of(options.require("client")));
@@ -1003,7 +1006,7 @@ public final class ExtRefs {
                 if (remaining != null && !remaining.contains(entry)) {
                     state = "patched";
                     patchedCount++;
-                } else if (KnownIssues.contains(known, problem, entry,
+                } else if (known.contains(problem, entry,
                         usage.aliases.getOrDefault(entry, Set.of()))) {
                     state = "known";
                     knownCount++;
@@ -1058,25 +1061,52 @@ public final class ExtRefs {
         return qualified.substring(0, qualified.lastIndexOf('.'));
     }
 
-    /** Link-gap known-issue list ({@code port/scripts/link-gap/known-<profile>.json}): key -> reason. */
-    static final class KnownIssues {
-        static Map<String, String> load(Path file) throws IOException {
-            Map<String, String> known = new HashMap<>();
+    /** The public usage digests or an explicitly supplied private link-gap list. */
+    record KnownIssues(Set<String> keys, Set<String> digests, String profile) {
+        private static String header(String profile) {
+            return "gaius-link-gap-known-sha256/1 " + profile;
+        }
+
+        static KnownIssues load(Path file, String profile) throws IOException {
+            if (file.toString().endsWith(".sha256")) {
+                List<String> lines = Files.readAllLines(file);
+                if (lines.isEmpty() || !lines.getFirst().equals(header(profile))) {
+                    throw new IOException(file + ": expected " + header(profile));
+                }
+                Set<String> scan = new HashSet<>();
+                Set<String> usage = new HashSet<>();
+                for (String line : lines.subList(1, lines.size())) {
+                    if (!line.matches("(?:scan|usage) [a-f0-9]{64}")
+                            || !(line.startsWith("scan ") ? scan : usage).add(line.substring(line.indexOf(' ') + 1))) {
+                        throw new IOException(file + ": invalid or duplicate approval digest");
+                    }
+                }
+                return new KnownIssues(Set.of(), usage, profile);
+            }
+            Set<String> known = new HashSet<>();
             if (!Files.isRegularFile(file)) {
-                return known;
+                return new KnownIssues(known, Set.of(), profile);
             }
             String text = Files.readString(file);
             // A minimal reader for the fixed format: "reason": "...", "issues": [ "...", ... ].
             Matcher group = Pattern.compile("\"reason\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"\\s*,\\s*\"issues\"\\s*:\\s*\\[([^\\]]*)\\]")
                     .matcher(text);
             while (group.find()) {
-                String reason = group.group(1);
                 Matcher issue = Pattern.compile("\"((?:[^\"\\\\]|\\\\.)*)\"").matcher(group.group(2));
                 while (issue.find()) {
-                    known.put(issue.group(1), reason);
+                    known.add(issue.group(1));
                 }
             }
-            return known;
+            return new KnownIssues(known, Set.of(), profile);
+        }
+
+        private String digest(String key) {
+            try {
+                byte[] input = (header(profile) + "\0usage\0" + key).getBytes(StandardCharsets.UTF_8);
+                return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(input));
+            } catch (NoSuchAlgorithmException impossible) {
+                throw new AssertionError(impossible);
+            }
         }
 
         /**
@@ -1084,20 +1114,20 @@ public final class ExtRefs {
          * as one of the vanilla-owner forms of an inherited member (link-gap reports those on
          * the vanilla owner: {@code teavm-unresolved-method Owner.m()V (missing supertype X)}).
          */
-        static boolean contains(Map<String, String> known, String problem, String entry, Set<String> aliases) {
-            List<String> keys = new ArrayList<>();
-            keys.add(key(problem, entry));
+        boolean contains(String problem, String entry, Set<String> aliases) {
+            List<String> candidates = new ArrayList<>();
+            candidates.add(key(problem, entry));
             for (String alias : aliases) {
                 String body = alias.substring(2);
                 String member = alias.startsWith("F ") ? "field" : "method";
-                keys.add("teavm-missing-" + member + " " + body);
-                keys.add("teavm-unresolved-" + member + " " + body);
+                candidates.add("teavm-missing-" + member + " " + body);
+                candidates.add("teavm-unresolved-" + member + " " + body);
             }
-            for (String key : keys) {
-                if (known.containsKey(key)) {
+            for (String key : candidates) {
+                if ((!digests.isEmpty() && digests.contains(digest(key))) || keys.contains(key)) {
                     return true;
                 }
-                for (String candidate : known.keySet()) {
+                for (String candidate : keys) {
                     if (candidate.startsWith(key + " (")) {
                         return true;
                     }

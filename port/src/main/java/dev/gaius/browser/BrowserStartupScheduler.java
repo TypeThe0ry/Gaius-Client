@@ -121,8 +121,12 @@ public final class BrowserStartupScheduler {
             """)
     private static native boolean isBrowserRuntime();
 
+    private static boolean isWorkerRuntime() {
+        return JsBatch.enabled() ? JsBatch.isWorkerRuntime() : isWorkerRuntimeJs();
+    }
+
     @JSBody(script = "return typeof WorkerGlobalScope !== 'undefined' && globalThis instanceof WorkerGlobalScope;")
-    private static native boolean isWorkerRuntime();
+    private static native boolean isWorkerRuntimeJs();
 
     @JSBody(params = "detail", script = """
             try {

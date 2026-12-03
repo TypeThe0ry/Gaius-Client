@@ -619,6 +619,11 @@
       var telemetry = telemetryOf();
       var hidden = typeof document !== "undefined" && document.visibilityState !== "visible";
       var synchronizedToDisplay = Number(interval) !== 0;
+      var gpu = root.GaiusWebGpu;
+      if (gpu && typeof gpu.setUncappedSurfacePacing === "function") {
+        var world = root.__gaiusMinecraftState;
+        gpu.setUncappedSurfacePacing(!hidden && !synchronizedToDisplay && !!(world && world.level));
+      }
       var w = { resume: resume, cancel: cancel, telemetry: telemetry, requestedAt: telemetry ? clock() : 0, since: 0,
         done: false, timer: null, watch: true, presentToRaf: false, taskPosted: false, channelTask: false };
       allWaits.push(w);

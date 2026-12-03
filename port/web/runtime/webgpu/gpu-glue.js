@@ -68,9 +68,35 @@
   var regionCompletedEpoch = 0;
   var regionCompletionPending = false;
   var regionCompletionFailed = false;
-  // Surface submissions are retired by the browser's canvas FIFO, not by the JavaScript task
-  // that records them. Keep only a small number of those submissions ahead of the displayed frame;
-  // the WasmGC frame pacer waits on this gate before starting the next uncapped world frame.
+  // Explicit modes retain their previous behavior. Auto starts at the stock gate
+  // and only arms queue1 when the shared surface observer sees display cadence.
+  var surfacePacing = (function () {
+    try {
+      var mode = new URLSearchParams(root.location.search).get("pacing");
+      if (mode === null) return "auto";
+      if (mode === "present" || mode === "queue1" || mode === "queue2") return mode;
+    } catch (_) {}
+    return "";
+  })();
+  var uncappedSurfacePacing = false;
+  var pacedSurface = null;
+  function surfacePacingActive() {
+    return uncappedSurfacePacing && (!root.document || root.document.visibilityState === "visible") &&
+      !!(root.__gaiusMinecraftState && root.__gaiusMinecraftState.level);
+  }
+  if (surfacePacing) {
+    G.setUncappedSurfacePacing = function (active) {
+      if (active === uncappedSurfacePacing) return;
+      if (!active) {
+        resetPacedSurface();
+        if (surfaceVsync !== null) reconsiderSurfaceGate();
+      } else {
+        uncappedSurfacePacing = true;
+        if (surfaceVsync !== null) observeSurfaceRefresh();
+      }
+    };
+  }
+  // GPU queue completion retires surface submissions. It does not provide presentation feedback.
   var surfaceSubmitted = 0;
   var surfaceCompleted = 0;
   var surfaceGate = null;
@@ -85,8 +111,125 @@
   var surfaceRefreshLast = null;
   var surfaceRefreshPending = false;
   var surfaceRefreshSubmitted = 0;
+  // Independent qualification windows on the existing observer; never feed these
+  // into the stock age threshold. sgrefresh deliberately discards <8 ms samples,
+  // so use the preceding qualified observer window as the high-refresh reference.
+  var SURFACE_VSYNC_WINDOW = 16;
+  var SURFACE_VSYNC_FAST_MS = 3.5;
+  var surfaceVsync = surfacePacing === "auto" ? {
+    samples: new Float64Array(SURFACE_VSYNC_WINDOW), count: 0, last: null,
+    reference: 0, period: 0, good: 0, bad: 0, fast: 0, active: false
+  } : null;
+
+  function resetSurfaceVsync() {
+    if (surfaceVsync === null) return;
+    var d = surfaceVsync;
+    d.count = d.reference = d.period = d.good = d.bad = d.fast = 0;
+    d.last = null;
+    d.active = false;
+  }
+
+  function recordSurfaceVsync(at) {
+    var d = surfaceVsync;
+    var interval = d.last === null ? 0 : at - d.last;
+    d.last = at;
+    if (!(interval > 0)) return;
+    if (interval < SURFACE_VSYNC_FAST_MS || (d.period && interval < d.period * 0.72)) {
+      // A run of genuinely fast callbacks is stronger evidence than missed or
+      // late display frames. Never relearn those callbacks as a faster screen.
+      if (++d.fast >= 3) {
+        d.fast = 3;
+        d.count = d.reference = d.good = d.bad = 0;
+        d.active = false;
+        return;
+      }
+    } else {
+      d.fast = 0;
+    }
+    d.samples[d.count++] = interval;
+    if (d.count !== SURFACE_VSYNC_WINDOW) return;
+    d.count = 0;
+    d.samples.sort();
+    var median = (d.samples[7] + d.samples[8]) * 0.5;
+    var tolerance = Math.max(0.35, median * 0.08);
+    var stable = median >= Math.max(4, d.period * 0.72) && median <= 25 &&
+      median - d.samples[2] <= tolerance && d.samples[13] - median <= tolerance;
+    // When the stock estimator covers this band, use it as an additional
+    // check. Near/below its 8 ms cutoff it cannot estimate high-refresh rAF.
+    if (stable && surfaceRefreshRobust !== null && surfaceRefreshSamples.length >= 5 && median >= 8.25) {
+      stable = Math.abs(surfaceRefreshPeriod - median) <= Math.max(0.6, median * 0.10);
+    }
+    var agrees = stable && d.reference > 0 && Math.abs(d.reference - median) <= tolerance;
+    d.reference = stable ? median : 0;
+    if (agrees) {
+      d.bad = 0;
+      if (++d.good >= 2) {
+        d.good = 2;
+        d.active = true;
+        d.period = median;
+      }
+    } else {
+      d.good = 0;
+      if (++d.bad >= 3) {
+        d.bad = 3;
+        d.active = false;
+      }
+    }
+  }
+  // Robust refresh-period estimator that avoids Math.min collapse under --disable-gpu-vsync
+  // or stray <8 ms rAF jitter. Profile default (__gaiusSgRefreshDefault) is overridden by
+  // explicit ?sgrefresh=0|1. OFF path allocates zero extra state.
+  var surfaceRefreshRobustEnabled = (function () {
+    var switches = root.__gaiusSwitches;
+    if (switches && typeof switches.sgrefresh === "boolean") return switches.sgrefresh;
+    if (typeof root.__gaiusSgRefresh === "boolean") return root.__gaiusSgRefresh;
+    try {
+      if (root.location && root.location.search) {
+        var values = new URLSearchParams(root.location.search).getAll("sgrefresh");
+        if (values.length > 0) {
+          var value = values[values.length - 1];
+          if (value === "0" || value === "false" || value === "off") return false;
+          if (value === "1" || value === "true" || value === "on") return true;
+        }
+      }
+    } catch (_) {}
+    return root.__gaiusSgRefreshDefault === true;
+  })();
+  var surfaceRefreshRobust = surfaceRefreshRobustEnabled
+    ? { recent: new Uint8Array(64), pos: 0, count: 0, fastCount: 0 }
+    : null;
   var surfaceAdaptiveCap = 3;
   var surfaceSubmitTimes = Object.create(null);
+  // Shared linear-memory status block & command batching (?jsbatch=1, default off).
+  var batchStatusAddr = 0;
+  var batchFenceEpochArmed = 0;
+  var batchCompletedFenceEpoch = 0;
+  var batchFailedFenceEpoch = 0;
+  var batchBitDv = new DataView(new ArrayBuffer(8));
+
+  function linearI32() {
+    var linear = root.__gaiusLinear;
+    if (linear && linear.i32) {
+      linear.refresh();
+      return linear.i32;
+    }
+    var memory = root.__gaiusWasmMemory;
+    return memory && memory.buffer ? new Int32Array(memory.buffer) : null;
+  }
+
+  function syncBatchStatus() {
+    if (batchStatusAddr === 0) return;
+    var i32 = linearI32();
+    if (!i32) return;
+    var base = batchStatusAddr >>> 2;
+    if (base + 5 > i32.length) return;
+    var usable = deviceUsable();
+    i32[base] = usable ? 1 : 0;
+    i32[base + 1] = (usable && deviceInUse && G.status === 2 && root.__gaiusGpuBackend === "webgpu") ? 1 : 0;
+    i32[base + 2] = (generation + 1) | 0;
+    i32[base + 3] = batchCompletedFenceEpoch | 0;
+    i32[base + 4] = batchFailedFenceEpoch | 0;
+  }
 
   function now() {
     return root.performance && root.performance.now ? root.performance.now() : Date.now();
@@ -596,6 +739,9 @@
       stalls: stats.stalls, waitedMs: stats.waitedMs, adaptiveCap: stats.adaptiveCap,
       mode: surfaceGateRolling() ? "rolling" : "drain",
       cap: surfaceGateCap(),
+      pacing: activeSurfacePacingCap() === 1 ? "queue1" : activeSurfacePacingCap() === 2 ? "queue2" :
+        surfacePacing === "present" && surfacePacingActive() ? "present" : "baseline",
+      pacingRefreshPeriodMs: surfaceVsync === null ? 0 : surfaceVsync.period,
       count: surfaceGateRecorded,
       dropped: surfaceGateRecorded - kept,
       totalMs: stats.surfaceGateWaitMsTotal,
@@ -623,6 +769,8 @@
   // The number of surface frames the game may run ahead of the retired ones. G.surfaceBackpressureCap
   // (an integer from 1 to 16) or the launcher switch gaiusSurfaceGateCap overrides auto mode.
   function surfaceGateCap() {
+    var pacingCap = activeSurfacePacingCap();
+    if (pacingCap) return pacingCap;
     var configured = surfaceConfiguredCap;
     var switches = root.__gaiusSwitches;
     if (switches && Number(switches.gaiusSurfaceGateCap) >= 1) configured = Number(switches.gaiusSurfaceGateCap);
@@ -633,7 +781,14 @@
     return surfaceAdaptiveCap;
   }
 
+  function activeSurfacePacingCap() {
+    if (surfacePacing === "auto") return surfaceVsync.active && surfacePacingActive() ? 1 : 0;
+    if (surfacePacing !== "queue1" && surfacePacing !== "queue2") return 0;
+    return surfacePacingActive() ? (surfacePacing === "queue1" ? 1 : 2) : 0;
+  }
+
   function surfaceGateAuto() {
+    if (activeSurfacePacingCap()) return false;
     var switches = root.__gaiusSwitches;
     return !(switches && Number(switches.gaiusSurfaceGateCap) >= 1) &&
       (surfaceConfiguredCap === "auto" || surfaceConfiguredCap == null);
@@ -646,6 +801,48 @@
     return G.stats.inFlight >= 96 || G.stats.oldestAgeMs > 2 * surfaceRefreshPeriod;
   }
 
+  var SURFACE_REFRESH_DEFAULT_MS = 1000 / 60;
+  var SURFACE_REFRESH_MIN_MS = 8;
+  var SURFACE_REFRESH_MAX_MS = 50;
+  var SURFACE_REFRESH_FAST_MS = 4;
+
+  function resetSurfaceRefreshRobust() {
+    surfaceRefreshRobust.pos = 0;
+    surfaceRefreshRobust.count = 0;
+    surfaceRefreshRobust.fastCount = 0;
+  }
+
+  function recordRobustSurfaceRefresh(interval) {
+    if (!(interval > 0 && interval <= 100)) return;
+    var r = surfaceRefreshRobust;
+    var isFast = interval < SURFACE_REFRESH_FAST_MS ? 1 : 0;
+    if (r.count < 64) {
+      r.count++;
+    } else {
+      r.fastCount -= r.recent[r.pos];
+    }
+    r.recent[r.pos] = isFast;
+    r.fastCount += isFast;
+    r.pos = (r.pos + 1) & 63;
+    // Uncapped / vsync-off rAF: never shrink the age threshold below the default 60 Hz period.
+    if (r.fastCount >= 2 && r.fastCount * 4 >= r.count) {
+      if (surfaceRefreshPeriod < SURFACE_REFRESH_DEFAULT_MS) {
+        surfaceRefreshPeriod = SURFACE_REFRESH_DEFAULT_MS;
+      }
+      return;
+    }
+    // Exclude <8 ms jitter samples; take median clamped to [8, 50] ms.
+    if (interval < SURFACE_REFRESH_MIN_MS) return;
+    surfaceRefreshSamples.push(interval);
+    if (surfaceRefreshSamples.length > 61) surfaceRefreshSamples.shift();
+    var sorted = surfaceRefreshSamples.slice().sort(function (a, b) { return a - b; });
+    var mid = sorted.length >>> 1;
+    var median = (sorted.length & 1) ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) * 0.5;
+    var clamped = Math.max(SURFACE_REFRESH_MIN_MS, Math.min(SURFACE_REFRESH_MAX_MS, median));
+    if (clamped < SURFACE_REFRESH_DEFAULT_MS && surfaceRefreshSamples.length < 5) return;
+    surfaceRefreshPeriod = clamped;
+  }
+
   // One shared refresh observer while there is surface work. No timer or game activation is
   // replaced by this observer. droppedRaf counts visible refreshes with no new submission
   // while the surface gate is parked; it is unrelated to wait-history ring eviction.
@@ -656,26 +853,37 @@
       surfaceRefreshPending = false;
       if (terminated) return;
       var hidden = root.document && root.document.visibilityState !== "visible";
+      var detectVsync = surfaceVsync !== null && surfacePacingActive();
+      if (!detectVsync) resetSurfaceVsync();
       if (hidden) {
         surfaceRefreshLast = null;
         surfaceRefreshSamples.length = 0;
+        if (surfaceRefreshRobust !== null) resetSurfaceRefreshRobust();
       } else {
         if (surfaceRefreshLast !== null) {
           var interval = at - surfaceRefreshLast;
-          if (interval >= 4 && interval <= 100) {
+          if (surfaceRefreshRobust !== null) {
+            recordRobustSurfaceRefresh(interval);
+          } else if (interval >= 4 && interval <= 100) {
             surfaceRefreshSamples.push(interval);
             if (surfaceRefreshSamples.length > 120) surfaceRefreshSamples.shift();
             surfaceRefreshPeriod = Math.min.apply(Math, surfaceRefreshSamples);
           }
         }
         surfaceRefreshLast = at;
+        if (detectVsync) recordSurfaceVsync(at);
         if (surfaceGate !== null && surfaceSubmitted === surfaceRefreshSubmitted) G.stats.droppedRaf++;
       }
       surfaceRefreshSubmitted = surfaceSubmitted;
       updateSurfacePending();
       reconsiderSurfaceGate();
       if (G.stats.inFlight || surfaceGate !== null) observeSurfaceRefresh();
-      else { surfaceRefreshLast = null; surfaceRefreshSamples.length = 0; }
+      else {
+        surfaceRefreshLast = null;
+        surfaceRefreshSamples.length = 0;
+        if (surfaceRefreshRobust !== null) resetSurfaceRefreshRobust();
+        if (detectVsync) observeSurfaceRefresh();
+      }
     });
   }
 
@@ -696,6 +904,7 @@
   // __gaiusSwitches.gaiusSurfaceGate or __gaiusSurfaceGate set to "drain") waits at the cap for the
   // whole queue (onSubmittedWorkDone once) and retires every frame submitted so far.
   function surfaceGateRolling() {
+    if (activeSurfacePacingCap()) return true;
     var mode = G.surfaceGateMode;
     if (mode === "rolling") return true;
     if (mode === "drain") return false;
@@ -1051,6 +1260,7 @@
       G.status = 2;
       G.stats.deviceRecoveries++;
       root.__gaiusGpuBackend = "webgpu";
+      syncBatchStatus();
       note("WebGPU device recovered in session");
       return true;
     });
@@ -1066,7 +1276,12 @@
     G.device = null;
     G.queue = null;
     invalidateRegionEpochs();
+    batchFenceEpochArmed = 0;
+    batchCompletedFenceEpoch = 0;
+    batchFailedFenceEpoch = 0;
+    syncBatchStatus();
     var recoveryGeneration = generation;
+    if (surfacePacing) resetPacedSurface();
     releaseSurfaceGate();
     surfaceParts.length = 0;
     lastSurfaceViewHandle = 0;
@@ -1141,6 +1356,7 @@
       G.lostReason = String(reason && reason.reason ? reason.reason : "unknown") + ": "
         + String(reason && reason.message ? reason.message : "") + " (" + String(error && error.message ? error.message : error) + ")";
       G.failure = "WebGPU device recovery failed: " + G.lostReason;
+      syncBatchStatus();
       note(G.failure);
       showLostPrompt(G.lostReason);
       return false;
@@ -1162,6 +1378,7 @@
       } else {
         G.status = -1;
         G.failure = "WebGPU device lost: " + (lost && lost.message ? lost.message : "unknown");
+        syncBatchStatus();
       }
     });
     device.addEventListener("uncapturederror", function (event) {
@@ -1267,6 +1484,7 @@
         }
         G.status = 2;
         G.startup.readyAt = now();
+        syncBatchStatus();
         return true;
       })
       .catch(fail);
@@ -1297,6 +1515,7 @@
   G.terminate = function (reason) {
     if (terminated) return false;
     terminated = true;
+    if (surfacePacing) resetPacedSurface();
     recovering = false;
     G.recovering = false;
     releaseSurfaceGate();
@@ -1405,6 +1624,7 @@
     G.failure = G.lostReason;
     try { if (oldDevice && oldDevice.destroy) oldDevice.destroy(); } catch (_) {}
     if (root.__gaiusGpuBackend === "webgpu") root.__gaiusGpuBackend = "";
+    syncBatchStatus();
     return true;
   };
 
@@ -1522,6 +1742,7 @@
       deviceInUse = true;
       G.startup.deviceInUseAt = now();
       root.__gaiusGpuBackend = "webgpu";
+      syncBatchStatus();
       schedulePipelineIdleWork();
       // The indirect terrain path is explicitly opt-in.  Its compute pipelines are also
       // asynchronous, so start validation beside the ordinary render-pipeline warmup rather than
@@ -3920,8 +4141,13 @@
       buffers.push(uploadEncoder.finish());
       uploadEncoder = null;
     }
+    var pacedFrame = null;
     if (surfaceParts.length > 0) {
-      surfaceEncoded = appendSurfaceParts(buffers);
+      if (surfacePacing === "present" && surfacePacingActive()) pacedFrame = appendPacedSurface(buffers);
+      if (pacedFrame === null) {
+        if (pacedSurface !== null) clearPacedSurface();
+        surfaceEncoded = appendSurfaceParts(buffers);
+      }
     }
     if (encoder !== null) {
       buffers.push(encoder.finish());
@@ -3940,6 +4166,9 @@
         if (surfaceEncoded) {
           submittedSurfaceViewHandle = lastSurfaceViewHandle;
           noteSurfaceSubmission();
+        } else if (pacedFrame !== null) {
+          submittedSurfaceViewHandle = lastSurfaceViewHandle;
+          requestPacedSurface(pacedFrame);
         }
       }
       ringAfterSubmit();
@@ -3955,6 +4184,7 @@
     }
     noteRegionSubmission();
     G.stats.submits++;
+    syncBatchStatus();
     if (submitDiagnostics) {
       var submitMs = now() - submitStart;
       G.stats.submitMsTotal += submitMs;
@@ -3997,7 +4227,9 @@
   };
 
   function fencesAfterSubmit() {
-    if (fencesEncoded.length === 0) {
+    var armedEpoch = batchFenceEpochArmed;
+    batchFenceEpochArmed = 0;
+    if (fencesEncoded.length === 0 && armedEpoch === 0) {
       return;
     }
     var submitted = fencesEncoded;
@@ -4005,10 +4237,30 @@
     var fenceGeneration = generation;
     G.queue.onSubmittedWorkDone().then(function () {
       if (terminated || fenceGeneration !== generation) return;
-      submitted.forEach(function (fence) { fence.status = G.lostReason ? -1 : 1; });
+      if (submitted.length > 0) {
+        submitted.forEach(function (fence) { fence.status = G.lostReason ? -1 : 1; });
+      }
+      if (armedEpoch !== 0) {
+        if (G.lostReason) {
+          if (batchFailedFenceEpoch === 0 || armedEpoch < batchFailedFenceEpoch) {
+            batchFailedFenceEpoch = armedEpoch;
+          }
+        } else if (armedEpoch > batchCompletedFenceEpoch) {
+          batchCompletedFenceEpoch = armedEpoch;
+        }
+        syncBatchStatus();
+      }
     }, function (error) {
       if (terminated || fenceGeneration !== generation) return;
-      submitted.forEach(function (fence) { fence.status = -1; });
+      if (submitted.length > 0) {
+        submitted.forEach(function (fence) { fence.status = -1; });
+      }
+      if (armedEpoch !== 0) {
+        if (batchFailedFenceEpoch === 0 || armedEpoch < batchFailedFenceEpoch) {
+          batchFailedFenceEpoch = armedEpoch;
+        }
+        syncBatchStatus();
+      }
       note("fence completion failed: " + (error && error.message ? error.message : error));
     });
   }
@@ -5135,6 +5387,9 @@
     if (G.canvas.height !== height) {
       G.canvas.height = height;
     }
+    // RpSurface/B1Surface applies the new swap interval immediately after configure. Skip the
+    // experiment until the ensuing WasmGC boundary confirms the new interval.
+    if (surfacePacing) resetPacedSurface();
     G.context.configure({ device: G.device, format: G.canvasFormat, alphaMode: "opaque" });
     return true;
   };
@@ -5182,6 +5437,71 @@
     }
     surfaceParts.length = 0;
     return encoded;
+  }
+
+  function resetPacedSurface() {
+    uncappedSurfacePacing = false;
+    resetSurfaceVsync();
+    clearPacedSurface();
+  }
+
+  function clearPacedSurface() {
+    var pending = pacedSurface;
+    pacedSurface = null;
+    if (pending === null) return;
+    if (pending.raf !== null && typeof root.cancelAnimationFrame === "function") {
+      root.cancelAnimationFrame(pending.raf);
+    }
+    pending.texture.destroy();
+  }
+
+  // The game can suspend while rendering the following frame into the same target. Copy the
+  // completed frame in command order, so the rAF cannot display a partially overwritten target.
+  // Reusing one private snapshot is safe: a single GPU queue orders every copy and display blit.
+  function appendPacedSurface(buffers) {
+    if (typeof root.requestAnimationFrame !== "function") return null;
+    var view = resourceRecords[lastSurfaceViewHandle];
+    var source = view && resourceRecords[view.textureHandle];
+    if (!source || view.cube || view.mipCount !== 1 || !(source.usage & 1) ||
+        (source.format !== "rgba8unorm" && source.format !== "bgra8unorm" &&
+         source.format !== "rgba8unorm-srgb" && source.format !== "bgra8unorm-srgb")) return null;
+    var width = Math.max(1, source.width >> view.baseMip);
+    var height = Math.max(1, source.height >> view.baseMip);
+    var rendered = get(view.textureHandle);
+    if (!rendered) return null;
+    var canvas = gameCanvas();
+    var pending = pacedSurface;
+    if (pending === null || pending.canvas !== canvas || pending.width !== width ||
+        pending.height !== height || pending.format !== source.format) {
+      clearPacedSurface();
+      var texture = G.device.createTexture({ label: "gaius pacing snapshot", size: [width, height],
+        format: source.format, usage: 2 | 4 }); // COPY_DST | TEXTURE_BINDING
+      pacedSurface = pending = { width: width, height: height, format: source.format,
+        texture: texture, view: texture.createView(), canvas: canvas, raf: null };
+    }
+    for (var i = 0; i < surfaceParts.length; i++) {
+      var part = surfaceParts[i];
+      if (part.buffer) buffers.push(part.buffer);
+    }
+    var commands = G.device.createCommandEncoder({ label: "gaius pacing snapshot" });
+    commands.copyTextureToTexture({ texture: rendered, mipLevel: view.baseMip },
+      { texture: pending.texture }, [width, height, 1]);
+    buffers.push(commands.finish());
+    surfaceParts.length = 0;
+    return pending;
+  }
+
+  function requestPacedSurface(pending) {
+    if (pending.raf !== null) return;
+    pending.raf = root.requestAnimationFrame(function () {
+      pending.raf = null;
+      if (pending !== pacedSurface || !deviceUsable() || !surfacePacingActive() ||
+          pending.canvas !== gameCanvas()) return;
+      var texture = takeSurfaceTexture();
+      if (texture === null) return;
+      G.queue.submit([encodeSurfaceBlit(texture, pending.view)]);
+      noteSurfaceSubmission();
+    });
   }
 
   function blitPipeline() {
@@ -5467,6 +5787,151 @@
     });
   };
 
+  G.bindBatchStatus = function (address) {
+    batchStatusAddr = address | 0;
+    syncBatchStatus();
+  };
+
+  function bitsToF32(bits) {
+    batchBitDv.setInt32(0, bits | 0, true);
+    return batchBitDv.getFloat32(0, true);
+  }
+
+  function bitsToF64(lo, hi) {
+    batchBitDv.setInt32(0, lo | 0, true);
+    batchBitDv.setInt32(4, hi | 0, true);
+    return batchBitDv.getFloat64(0, true);
+  }
+
+  // Replays a linear-memory Int32 command stream encoded by WebGpuGlue (?jsbatch=1) in exact order.
+  G.execBatch = function (address, wordCount) {
+    var count = wordCount | 0;
+    if (count <= 0) return;
+    var i32 = linearI32();
+    if (!i32) return;
+    var p = (address | 0) >>> 2;
+    var end = p + count;
+    while (p < end) {
+      var op = i32[p++];
+      switch (op) {
+        case 1: // OP_PASS_COLOR
+          G.passColor(i32[p], i32[p + 1], i32[p + 2] !== 0,
+            bitsToF32(i32[p + 3]), bitsToF32(i32[p + 4]), bitsToF32(i32[p + 5]), bitsToF32(i32[p + 6]));
+          p += 7;
+          break;
+        case 2: // OP_PASS_DEPTH
+          G.passDepth(i32[p], i32[p + 1] !== 0, bitsToF64(i32[p + 2], i32[p + 3]), i32[p + 4] !== 0);
+          p += 5;
+          break;
+        case 3: // OP_PASS_BEGIN
+          G.passBegin(i32[p++]);
+          break;
+        case 4: // OP_PASS_END
+          G.passEnd();
+          break;
+        case 5: // OP_PASS_SUSPEND
+          G.passSuspend();
+          break;
+        case 6: // OP_PASS_RESUME
+          G.passResume();
+          break;
+        case 7: // OP_SET_PIPELINE
+          G.setPipeline(i32[p++]);
+          break;
+        case 8: // OP_SET_VERTEX_BUFFER
+          G.setVertexBuffer(i32[p], i32[p + 1], i32[p + 2], i32[p + 3]);
+          p += 4;
+          break;
+        case 9: // OP_SET_INDEX_BUFFER
+          G.setIndexBuffer(i32[p], i32[p + 1] !== 0, i32[p + 2]);
+          p += 3;
+          break;
+        case 10: // OP_SET_BIND_GROUP
+          G.setBindGroup(i32[p], i32[p + 1], i32[p + 2], i32[p + 3], i32[p + 4], i32[p + 5], i32[p + 6]);
+          p += 7;
+          break;
+        case 11: // OP_STAGE_OFFSET
+          G.stageOffset(i32[p], i32[p + 1]);
+          p += 2;
+          break;
+        case 12: // OP_SET_BIND_GROUP_STAGED
+          G.setBindGroupStaged(i32[p], i32[p + 1], i32[p + 2]);
+          p += 3;
+          break;
+        case 13: // OP_SET_SCISSOR
+          G.setScissor(i32[p], i32[p + 1], i32[p + 2], i32[p + 3]);
+          p += 4;
+          break;
+        case 14: // OP_DRAW
+          G.draw(i32[p], i32[p + 1], i32[p + 2], i32[p + 3]);
+          p += 4;
+          break;
+        case 15: // OP_DRAW_INDEXED
+          G.drawIndexed(i32[p], i32[p + 1], i32[p + 2], i32[p + 3], i32[p + 4]);
+          p += 5;
+          break;
+        case 16: // OP_DRAW_WITH_OFFSETS
+          G.drawWithOffsets(i32[p], i32[p + 1], i32[p + 2], i32[p + 3], i32[p + 4], i32[p + 5],
+            i32[p + 6], i32[p + 7], i32[p + 8], i32[p + 9]);
+          p += 10;
+          break;
+        case 17: // OP_DRAW_INDEXED_WITH_OFFSETS
+          G.drawIndexedWithOffsets(i32[p], i32[p + 1], i32[p + 2], i32[p + 3], i32[p + 4], i32[p + 5],
+            i32[p + 6], i32[p + 7], i32[p + 8], i32[p + 9], i32[p + 10]);
+          p += 11;
+          break;
+        case 18: // OP_DRAW_INDEXED_INDIRECT
+          G.drawIndexedIndirect(i32[p], i32[p + 1], i32[p + 2]);
+          p += 3;
+          break;
+        case 19: // OP_DRAW_INDEXED_INDIRECT_WITH_OFFSETS
+          G.drawIndexedIndirectWithOffsets(i32[p], i32[p + 1], i32[p + 2], i32[p + 3], i32[p + 4], i32[p + 5],
+            i32[p + 6], i32[p + 7], i32[p + 8]);
+          p += 9;
+          break;
+        case 20: // OP_COPY_BUFFER_TO_BUFFER
+          G.copyBufferToBuffer(i32[p], i32[p + 1], i32[p + 2], i32[p + 3], i32[p + 4]);
+          p += 5;
+          break;
+        case 21: // OP_BIND_BUFFER
+          G.bindBuffer(i32[p], i32[p + 1], i32[p + 2], i32[p + 3]);
+          p += 4;
+          break;
+        case 22: // OP_BIND_TEXTURE
+          G.bindTexture(i32[p], i32[p + 1], i32[p + 2], i32[p + 3]);
+          p += 4;
+          break;
+        case 23: // OP_CLOSE_FENCE
+          G.closeFence(i32[p++]);
+          break;
+        case 24: // OP_DESTROY_BUFFER
+          G.destroyBuffer(i32[p++]);
+          break;
+        case 25: // OP_DESTROY_TEXTURE
+          G.destroyTexture(i32[p++]);
+          break;
+        case 26: // OP_RELEASE_HANDLE
+          G.releaseHandle(i32[p++]);
+          break;
+        case 27: // OP_BLIT_TO_SURFACE
+          G.blitToSurface(i32[p++]);
+          break;
+        case 28: // OP_UPLOAD_LINEAR
+          G.uploadLinear(i32[p], i32[p + 1], i32[p + 2], i32[p + 3]);
+          p += 4;
+          break;
+        case 29: // OP_ARM_FENCE_EPOCH
+          batchFenceEpochArmed = i32[p++] | 0;
+          break;
+        case 30: // OP_SUBMIT
+          G.submit();
+          break;
+        default:
+          return;
+      }
+    }
+  };
+
   // The WasmGC render path imports these functions directly. The table is built after the loss
   // guards below are installed, so each import reaches the same entry a JSBody call would: the
   // guarded wrapper, or for the hot calls (which are not wrapped) the function's own one-branch
@@ -5479,7 +5944,8 @@
     "gpuIndirectDrawIndexed", "gpuIndirectDrawIndexedRanges", "gpuIndirectDrawIndexedSource", "gpuIndirectRequested",
     "gpuIndirectParityReadbackLive", "gpuIndirectHiZRequested", "gpuIndirectEncodeFrustum", "gpuIndirectEncodeHiZ", "gpuIndirectEncodeHiZLive",
     "drawIndexedIndirectWithOffsets", "drawWithOffsets", "regionArenaEnabled", "regionArenaNextRetireEpoch", "regionArenaCompletedEpoch", "regionArenaGeneration",
-    "submit", "createFence", "fenceStatus", "closeFence", "blitToSurface", "present"
+    "submit", "createFence", "fenceStatus", "closeFence", "blitToSurface", "present",
+    "execBatch", "bindBatchStatus"
   ];
   // Keep WasmGC instantiation and the WebGL2 fallback linkable when an older glue is loaded.  The
   // capability predicate above still reports false, so no Java path can mistake this for support.

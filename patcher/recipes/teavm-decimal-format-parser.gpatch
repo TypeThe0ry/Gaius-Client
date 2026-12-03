@@ -1,0 +1,15 @@
+gaius-source-patch 2
+base 323bf92e22618021bb85d51c00fe8d34b0306529d09c823939bbeb7d64a034d6
+result 94cad354f11028f82221d6b9006e286e661600b0aaf38ecb4845e63f354fbd9d
+@@ 14 0
+=2 1
++ *  Modified for Gaius: Included decimal pattern parsing in the browser class-library override.
+@@ 61 2
+~56 12
+~61 16
+~62 16
++            } else if (negativePrefix.length == 0) {
+~51 16
+~71 12
++                negativeSuffix = new FormatField[0];
+=59 1

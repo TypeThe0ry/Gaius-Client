@@ -64,6 +64,8 @@ pub mod kind {
     /// `run_surface`: surface rules over a filled chunk.
     pub const SURFACE: u16 = WORLDGEN_FAMILY | 0x04;
     pub const ORE: u16 = WORLDGEN_FAMILY | 0x05;
+    /// `run_load_features`: validates and installs a FEATURES image.
+    pub const LOAD_FEATURES: u16 = WORLDGEN_FAMILY | 0x06;
     /// Shader translation.
     pub const SHADER_FAMILY: u16 = 0x0500;
     /// `run_shader_xlat`: one SPIR-V module to WGSL.

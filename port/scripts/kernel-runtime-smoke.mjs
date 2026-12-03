@@ -563,6 +563,57 @@ check("a load_model_table job primes every new mesher instance, once per load", 
   runtime.terminate();
 });
 
+check("worldgen primers retain each kind and generator slot across a server client", async () => {
+  const env = createEnv();
+  env.context.GaiusKernelMirror.family = () => "worldgen";
+  const worldgen = {kinds: ["load_generator", "load_features", "terrain"], variants: {baseline: {bytes: encodeModule(
+    {name: "worldgen", kinds: ["load_generator", "load_features", "terrain"]})}}};
+  const runtime = create(env, {kernels: {worldgen}, maxPrimersPerKernel: 4, maxPrimerBytes: 160});
+  const payload = (key) => {
+    const bytes = new ArrayBuffer(40);
+    const view = new DataView(bytes);
+    view.setUint32(0, 0x424a4b47, true);
+    view.setUint32(16, key, true);
+    return bytes;
+  };
+  const channel = new MessageChannel();
+  runtime.attachPort(channel.port1);
+  const client = env.Runtime.connect(channel.port2);
+  await client.ready;
+  try {
+    for (const kind of ["load_generator", "load_features"]) for (const key of [7, 8]) {
+      assert.equal(client.setPrimer({kind, payload: payload(key), version: 2}), true);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const kernel = runtime.kernels.get("worldgen");
+    assert.equal(kernel.primers.size, 4);
+    assert.equal(runtime.budget.instances.get("primer:worldgen"), 160);
+    assert.equal(runtime.setPrimer("worldgen", {kind: "load_features", payload: payload(7), version: 3}), true);
+    assert.equal(kernel.primers.size, 4, "repeated slot replaces its retained image");
+    assert.equal(runtime.setPrimer("worldgen", {kind: "load_features", payload: payload(9)}), false);
+    const oversized = new ArrayBuffer(200);
+    new Uint8Array(oversized).set(new Uint8Array(payload(7)));
+    assert.equal(runtime.setPrimer("worldgen", {kind: "load_features", payload: oversized, version: 4}), false);
+    assert.equal(runtime.budget.instances.get("primer:worldgen"), 160);
+    assert.equal(runtime.setPrimer("worldgen", {kind: "load_features", payload: payload(7), version: 1}), false);
+    await runtime.submit("terrain", tagged(77), {kernel: "worldgen"});
+    assert.equal(runtime.telemetry().primed, 4);
+    runtime.crash(runtime.slots[0], {code: "worker-crashed", message: "primer lifecycle"});
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await runtime.submit("terrain", tagged(78), {kernel: "worldgen"});
+    assert.equal(runtime.telemetry().primed, 8);
+    assert.equal(client.setPrimer(null, "worldgen"), true);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(kernel.primers.size, 0);
+    assert.equal(runtime.budget.instances.has("primer:worldgen"), false);
+  } finally {
+    client.close();
+    runtime.terminate();
+    channel.port1.close();
+    channel.port2.close();
+  }
+});
+
 check("memory pressure trims loaded instances, at most once per interval", async () => {
   const env = createEnv();
   const mesher = {kinds: ["mesh_section"], variants: {simd: {bytes: encodeModule(

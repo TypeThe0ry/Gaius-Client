@@ -115,6 +115,11 @@
   "inputSeam": "sdl3",
   "shaderFront": "renderpearl",
   "worldgenKernelDefault": true,
+  "featuresKernelSupported": true,
+  "featuresKernelDefault": true,
+  "jsBatchDefault": true,
+  "cpuesdgDefault": true,
+  "sgrefreshDefault": true,
   "bringup": {
     "shader": {
       "source": "ShaderXlatCorpusDump.java",
@@ -133,6 +138,10 @@
     "floorMode": "math-floor",
     "synth": "f32",
     "densityGraph": "sampler-f32",
+    "irVersion": 1
+  },
+  "featureSemantics": {
+    "code": 1,
     "irVersion": 1
   },
   "storage": {
@@ -157,14 +166,15 @@
     ]
   },
   "kernelMirror": {
-    "lockSha256": "204b2b3441a8a9d8a6df23196f3d5e0c713aa13dfd57484beaaee5e13acd3d76",
+    "lockSha256": "205e76d81a1b60d51b270d71d5ee55c72ade44e3f50401065d07d9b0ca85e7aa",
     "enabled": {
       "noise": true,
       "mesher": true,
       "light": true,
       "worldgen": true,
       "shaderxlat": true,
-      "ore": false
+      "ore": false,
+      "features": true
     }
   }
 }

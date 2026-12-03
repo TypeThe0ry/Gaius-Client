@@ -1,0 +1,12 @@
+gaius-source-patch 2
+base f8f9c85b5c3d5a29f9fceaf403acea0d58d5b32719003389876e50c2006dbf72
+result ae2a2e28b04f3b328a2da4d9f0d5a97cbf5383e6afa9855a4b318fdcb749735a
+@@ 4 2
+@@ 10 8
+@@ 24 3
++        int status = WebGpuGlue.fenceStatus(this.handle);
+@@ 37 6
+~38 12
+=23 1
+=12 1
+=42 1

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build two TeaVM overlays offline from the locked classlib and Vineflower JARs."""
+"""Reconstruct TeaVM overlays offline; prefetch the 26.3 JSPI sources with jspi --fetch."""
 
 import argparse
 import hashlib
@@ -8,10 +8,13 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from time import sleep
+from urllib.error import HTTPError
 from zipfile import ZipFile
 
 RECIPES = Path(__file__).resolve().parent
-sys.path.insert(0, str(RECIPES.parent / "tools"))
+sys.path[:0] = [str(RECIPES), str(RECIPES.parent / "tools")]
+from locked_source import read_source, source_pins
 from make_source_patches import apply_script
 
 PACKAGE = "org/teavm/classlib/java"
@@ -19,6 +22,67 @@ OVERLAYS = {
     f"{PACKAGE}/nio/TByteOrder": "teavm-byte-order.gpatch",
     f"{PACKAGE}/util/zip/TInflaterInputStream": "teavm-inflater-input-stream.gpatch",
 }
+
+WASMGC_263_OVERRIDES = (
+    "util/stream/doubleimpl/TDistinctDoubleStreamImpl",
+    "util/stream/doubleimpl/TSimpleDoubleStreamSpliterator",
+    "util/stream/impl/TDistinctStreamImpl",
+    "util/stream/impl/TSimpleStreamSpliterator",
+    "util/stream/impl/TSortedStreamImpl",
+    "util/stream/impl/TStreamOverSpliterator",
+    "util/stream/impl/TStreamOverSpliteratorSupplier",
+    "util/stream/intimpl/TDistinctIntStreamImpl",
+    "util/stream/intimpl/TSimpleIntStreamSpliterator",
+    "util/stream/longimpl/TDistinctLongStreamImpl",
+    "util/stream/longimpl/TSimpleLongStreamSpliterator",
+    "util/zip/TDeflater",
+    "util/zip/TDeflaterOutputStream",
+    "util/zip/TInflaterInputStream",
+)
+
+def jspi_sources(cache, out=None):
+    """Prefetch into cache, or stage both verified files from cache without networking."""
+    pending = {}
+    for pin in source_pins('jspi'):
+        name, size, digest = pin['path'], pin['bytes'], pin['sha256']
+        cached = cache / digest
+        if cached.exists():
+            with cached.open("rb") as stream:
+                data = stream.read(size + 1)
+        elif out is None:
+            for attempt in range(3):
+                try:
+                    data = read_source(pin, "Gaius-classlib-source-recipe")
+                    break
+                except HTTPError as error:
+                    error.close()
+                    if error.code not in (502, 503, 504) or attempt == 2:
+                        raise
+                    print(f"JSPI source {name}: HTTP {error.code}, retrying", file=sys.stderr)
+                    sleep(2 ** attempt)
+        else:
+            raise ValueError(f"missing {name} in {cache}; run apply-teavm-classlib.py jspi --fetch --cache DIR")
+        if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"JSPI source SHA-256 or size mismatch: {name}")
+        if out is not None or not cached.exists():
+            pending[out / name if out is not None else cached] = data
+
+    for path, data in pending.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            staged = Path(tmp) / "source"
+            staged.write_bytes(data)
+            staged.replace(path)
+
+
+def jspi_main(argv):
+    parser = argparse.ArgumentParser(description=jspi_sources.__doc__)
+    parser.add_argument("--cache", required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--fetch", action="store_true", help="provision public source pins before an offline build")
+    mode.add_argument("--out", type=Path, help="offline output directory for javac")
+    args = parser.parse_args(argv)
+    jspi_sources(args.cache, args.out)
 
 
 def verify(path, sha256):
@@ -33,6 +97,10 @@ def main():
     parser.add_argument("--maven-repository", type=Path, required=True)
     parser.add_argument("--vineflower", type=Path, required=True)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--file-streams", action="store_true", help="rebuild the 26.3 file stream overrides")
+    parser.add_argument("--hash-set", action="store_true", help="rebuild the 26.3 THashSet for the Gaius THashMap")
+    parser.add_argument("--wasmgc-263", action="store_true", help="apply the 26.3 WasmGC class-library source patches")
+    parser.add_argument("--source-list", type=Path, help="write the relative Java paths produced by this run")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     lock = json.loads((RECIPES.parent / "toolchain.lock").read_text(encoding="utf-8"))
@@ -61,14 +129,44 @@ def main():
             base = (decompiled / (Path(classname).name + ".java")).read_text(encoding="utf-8")
             script = (RECIPES / patch).read_text(encoding="utf-8")
             results[classname] = apply_script(script, base).encode("utf-8")
+        source_patches = {}
+        if args.file_streams:
+            source_patches.update({
+                f"{PACKAGE}/io/TFileInputStream": "teavm-file-input-stream.gpatch",
+                f"{PACKAGE}/io/TFileOutputStream": "teavm-file-output-stream.gpatch",
+                f"{PACKAGE}/io/TInputStreamReader": "teavm-input-stream-reader.gpatch",
+            })
+        if args.hash_set:
+            source_patches[f"{PACKAGE}/util/THashSet"] = "teavm-hash-set.gpatch"
+        if args.wasmgc_263:
+            for suffix in WASMGC_263_OVERRIDES:
+                classname = f"{PACKAGE}/{suffix}"
+                source_patches[classname] = f"teavm-wasmgc-26.3/{classname}.gpatch"
+            source_patches[f"{PACKAGE}/text/TDecimalFormatParser"] = "teavm-decimal-format-parser.gpatch"
+        if source_patches:
+            sources_relative = relative.removesuffix(".jar") + "-sources.jar"
+            pin = next(pin for pin in lock["mavenRepository"]["artifacts"] if pin["path"] == sources_relative)
+            with ZipFile(verify(args.maven_repository / sources_relative, pin["sha256"])) as source_archive:
+                for classname, patch in source_patches.items():
+                    base = source_archive.read(classname + ".java").decode("utf-8")
+                    script = (RECIPES / patch).read_text(encoding="utf-8")
+                    results[classname] = apply_script(script, base).encode("utf-8")
         for classname, data in results.items():
             target = args.out / (classname + ".java")
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
+            with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+                staged = Path(tmp) / "source"
+                staged.write_bytes(data)
+                staged.replace(target)
+        if args.source_list is not None:
+            args.source_list.write_text("".join(f"{name}.java\n" for name in sorted(results)), encoding="utf-8")
 
 
 if __name__ == "__main__":
     try:
-        main()
+        if sys.argv[1:2] == ["jspi"]:
+            jspi_main(sys.argv[2:])
+        else:
+            main()
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"TeaVM classlib recipe: {error}")

@@ -19,7 +19,7 @@
 // each profile and target is generated from the registry's run log (not from census diffs) into
 // <out>/<profile>/patch-manifest.<target>.json. --write also writes it to
 // port/mc/profiles/<profile>/patch-manifest.<target>.json; --compare classifies it against that
-// checked-in manifest (the lock diff below), and fails on a difference unless --warn.
+// checked-in manifest (the lock diff below), or against the exact SHA-256 pin in an export.
 // --fail injects failures (gaius.patch.fail), --bringup enables bring-up mode.
 // Exit status: 0 when no REQUIRED patch failed, no step crashed and (with --compare and without
 // --warn) the manifests are unchanged or exactly acknowledged. P7 write-set drift always fails;
@@ -35,7 +35,7 @@
 //
 // lint checks the registrations of port/tools without any jar: every PatchRegistry.run names a
 // valid spec, every id is in port/tools/patchkit/classification.tsv with the same kind and
-// vice versa, port/tools/target-skips/<target>.txt lists exactly the ids whose spec leaves the
+// vice versa, port/tools/target-skips/<target>.policy lists exactly the ids whose spec leaves the
 // other target out, and the chain of this tool matches build-overlays.sh. --self-test runs the
 // manifest generator and the lock diff on fixtures, then lint.
 
@@ -56,6 +56,7 @@ const ASM_VERSION = "9.8";
 export const KINDS = ["REQUIRED", "FEATURE", "PERF", "TELEMETRY"];
 export const OUTCOMES = ["APPLIED", "NOT_APPLICABLE", "DISABLED", "FAILED", "BRINGUP_SKIPPED"];
 export const TARGETS = ["js", "wasmgc"];
+const PROFILE_TERMS = /^(?:\*|(?:>=|<=)?\d+(?:\.\d+)+(?:,(?:>=|<=)?\d+(?:\.\d+)+)*)$/;
 const PATCH_ID = /^[A-Za-z0-9_$][A-Za-z0-9_$.:@-]*$/;
 const PROFILE_TERM = /^(?:\*|(?:>=|<=)?[0-9]+(?:\.[0-9]+)*)$/;
 const CATEGORIES = ["unchanged", "renamed", "target-changed", "failed", "new", "gone"];
@@ -294,17 +295,24 @@ export function notApplicableDeclaration(value) {
   return {reason: value.reason, targets: [...targets]};
 }
 
-/** port/tools/target-skips/<target>.txt: Map id -> {profiles, reason}. */
-export function readTargetSkips(target, root = repositoryRoot) {
+export function targetSkipPath(target, root = repositoryRoot) {
+  if (!TARGETS.includes(target)) throw new Error(`Unknown target ${target}`);
+  const base = join("port/tools/target-skips", target);
+  return existsSync(join(root, `${base}.txt`)) ? `${base}.txt` : `${base}.policy`;
+}
+
+/** The private target-skip list, or the sanitized public policy if absent. */
+export function readTargetSkips(target, root = repositoryRoot, policyPath = targetSkipPath(target, root)) {
   const entries = new Map();
-  const path = join(root, "port/tools/target-skips", `${target}.txt`);
+  const path = join(root, policyPath);
   readFileSync(path, "utf8").split(/\r?\n/).forEach((raw, index) => {
     const line = raw.replace(/#.*$/, "").trim();
     if (!line) return;
     const fields = line.split("|").map((field) => field.trim());
-    if (fields.length !== 3 || !PATCH_ID.test(fields[0]) || !fields[2]) {
+    if (fields.length !== 3 || !PATCH_ID.test(fields[0]) || !PROFILE_TERMS.test(fields[1]) || !fields[2]) {
       throw new Error(`${path}:${index + 1} must be "<patchId> | <profiles> | <reason>"`);
     }
+    if (entries.has(fields[0])) throw new Error(`${path}:${index + 1}: duplicate patch ID ${fields[0]}`);
     entries.set(fields[0], {profiles: fields[1], reason: fields[2]});
   });
   return entries;
@@ -835,6 +843,7 @@ function runChain({profile, target, classpath, scratch, options}) {
     }
   }
   if (options.usageLock) env.GAIUS_USAGE_LOCK = options.usageLock;
+  else if (options.metadata) env.GAIUS_USAGE_LOCK = join(options.metadata, "port/mc/profiles", profile, "usage.lock");
   const stepResults = [];
   let crashed = null;
   for (const step of steps) {
@@ -970,7 +979,8 @@ function verifyOverlay(argv) {
 function parseCheckArguments(argv) {
   const options = {profiles: [], targets: [], out: null, write: false, compare: false, warn: false,
     bringup: false, fail: null, keep: false, quiet: false, jars: {}, profileFile: null,
-    work: join(repositoryRoot, "port/work"), scratch: null, usageLock: null};
+    work: join(repositoryRoot, "port/work"), scratch: null, usageLock: null,
+    metadata: process.env.GAIUS_LOCAL_METADATA_DIR ? resolve(nativePath(process.env.GAIUS_LOCAL_METADATA_DIR)) : null};
   for (let index = 0; index < argv.length; index++) {
     const argument = argv[index];
     const value = () => {
@@ -1024,6 +1034,9 @@ function parseCheckArguments(argv) {
       throw new UsageError(`unknown profile ${profile} (no port/versions/${profile}.json)`);
     }
   }
+  if (options.write && (options.metadata || !existsSync(join(repositoryRoot, "port/native/kernel-mirror.toml")))) {
+    throw new UsageError("--write requires a private source checkout");
+  }
   if (options.warn && !options.compare) throw new UsageError("--warn needs --compare");
   return options;
 }
@@ -1044,6 +1057,9 @@ function check(argv) {
   let writeBlocks = 0;
   const pendingWrites = [];
   const acknowledgements = readAcknowledgements(repositoryRoot);
+  const pinFile = join(repositoryRoot, "patcher/local-metadata.lock");
+  const pins = options.compare && existsSync(pinFile) ? JSON.parse(readFileSync(pinFile, "utf8")) : {};
+  const digest = (data) => createHash("sha256").update(data).digest("hex");
   try {
     const started = Date.now();
     const classpath = compileTools(join(scratch, "classes"));
@@ -1080,9 +1096,11 @@ function check(argv) {
           const receipt = join(run.work, `overlay-${gate}.json`);
           if (existsSync(receipt)) copyFileSync(receipt, join(dirname(path), `overlay-${gate}.${target}.json`));
         }
-        const committed = join(repositoryRoot, "port/mc/profiles", profile, `patch-manifest.${target}.json`);
+        const logical = `port/mc/profiles/${profile}/patch-manifest.${target}.json`;
+        const committed = join(repositoryRoot, logical);
+        const usePrivateBaseline = !options.metadata && existsSync(committed);
         let diff;
-        if (existsSync(committed)) {
+        if (usePrivateBaseline) {
           const previous = JSON.parse(readFileSync(committed, "utf8"));
           if (previous.schema === 2) {
             for (const problem of validateTargets(previous)) {
@@ -1095,10 +1113,14 @@ function check(argv) {
           failures += diff.hardBlocking.length;
         }
         if (options.compare) {
-          if (!existsSync(committed)) {
-            console.log(`${options.warn ? "WARNING" : "ERROR"} ${profile} ${target}: no checked-in `
-              + `port/mc/profiles/${profile}/patch-manifest.${target}.json`);
-            differences++;
+          if (!usePrivateBaseline) {
+            const expected = pins[logical];
+            const actual = digest(readFileSync(path));
+            if (actual !== expected) {
+              console.log(`${options.warn ? "WARNING" : "ERROR"} ${profile} ${target}: `
+                + `${logical} SHA-256 ${actual}, expected ${expected ?? "a pin"}`);
+              differences++;
+            }
           } else {
             if (!diffIsClean(diff)) {
               differences++;
@@ -1140,7 +1162,8 @@ function check(argv) {
 export function lint(root = repositoryRoot) {
   const problems = [];
   const registrations = sourceRegistrations(root);
-  const classification = readClassification(root);
+  const classificationFile = join(root, "port/tools/patchkit/classification.tsv");
+  const classification = existsSync(classificationFile) ? readClassification(root) : null;
   const ids = new Map();
   for (const registration of registrations) {
     const where = `${registration.file}:${registration.line}`;
@@ -1176,17 +1199,17 @@ export function lint(root = repositoryRoot) {
     }
     ids.set(registration.id, {spec, where, domain: registration.domain ?? null,
       namesTargets: specNamesTargets(registration.spec) && (previous?.namesTargets ?? true)});
-    const row = classification.get(registration.id);
-    if (!row) {
+    const row = classification?.get(registration.id);
+    if (classification && !row) {
       problems.push(`${where}: ${registration.id} has no row in port/tools/patchkit/classification.tsv`);
-    } else if (row.kind !== spec.kind) {
+    } else if (row && row.kind !== spec.kind) {
       problems.push(`${where}: ${registration.id} is ${spec.kind} but classification.tsv says ${row.kind}`);
     }
     if (row?.wasm === "wasm-only" && JSON.stringify(spec.targets) !== JSON.stringify(["wasmgc"])) {
       problems.push(`${where}: ${registration.id} is wasm-only in classification.tsv but targets ${spec.targets}`);
     }
   }
-  for (const id of classification.keys()) {
+  for (const id of classification?.keys() ?? []) {
     if (!ids.has(id)) problems.push(`classification.tsv lists ${id}, which port/tools does not register`);
   }
   const versionFiles = existsSync(join(root, "port/versions")) ? readdirSync(join(root, "port/versions")) : [];
@@ -1210,18 +1233,19 @@ export function lint(root = repositoryRoot) {
   }
   try { readAcknowledgements(root); } catch (error) { problems.push(error.message); }
   for (const [target, other] of [["js", "wasmgc"], ["wasmgc", "js"]]) {
-    // target-skips/<target>.txt: the patches a <target> build skips (their spec leaves it out).
-    const listed = readTargetSkips(target, root);
+    // target-skips/<target>.policy: the patches a <target> build skips (their spec leaves it out).
+    const policyPath = targetSkipPath(target, root).replaceAll("\\", "/");
+    const listed = readTargetSkips(target, root, policyPath);
     const expected = [...ids].filter(([, value]) => !value.spec.targets.includes(target)).map(([id]) => id);
     for (const id of expected) {
-      if (!listed.has(id)) problems.push(`port/tools/target-skips/${target}.txt must list ${id} (targets ${other} only)`);
+      if (!listed.has(id)) problems.push(`${policyPath} must list ${id} (targets ${other} only)`);
     }
     for (const [id, entry] of listed) {
       const value = ids.get(id);
-      if (!value) problems.push(`port/tools/target-skips/${target}.txt lists ${id}, which port/tools does not register`);
-      else if (value.spec.targets.includes(target)) problems.push(`port/tools/target-skips/${target}.txt lists ${id}, whose spec includes ${target}`);
+      if (!value) problems.push(`${policyPath} lists ${id}, which port/tools does not register`);
+      else if (value.spec.targets.includes(target)) problems.push(`${policyPath} lists ${id}, whose spec includes ${target}`);
       else if (!entryCoversSpec(entry.profiles, value.spec.profiles)) {
-        problems.push(`port/tools/target-skips/${target}.txt: ${id} profiles ${entry.profiles} do not cover its spec (${value.spec.profiles})`);
+        problems.push(`${policyPath}: ${id} profiles ${entry.profiles} do not cover its spec (${value.spec.profiles})`);
       }
     }
   }
@@ -1354,8 +1378,8 @@ function selfTest() {
     write("port/tools/patchkit/classification.tsv", ["# fixture", "id\tkind\tcensus\twasm\treason",
       "DemoPatcher.ok\tPERF\t-\tjs-only\tfast", "DemoPatcher.kind\tREQUIRED\t-\tsame\tneeded",
       "DemoPatcher.gone\tPERF\t-\tsame\tno longer registered", ""].join("\n"));
-    write("port/tools/target-skips/wasmgc.txt", "DemoPatcher.kind | * | not js-only\n");
-    write("port/tools/target-skips/js.txt", "# none\n");
+    write("port/tools/target-skips/wasmgc.policy", "DemoPatcher.kind | * | not js-only\n");
+    write("port/tools/target-skips/js.policy", "# none\n");
     write("port/scripts/build-overlays.sh", readFileSync(join(repositoryRoot, "port/scripts/build-overlays.sh"), "utf8"));
     const fakeLint = lint(fake).problems.join("\n");
     for (const expected of [
@@ -1365,9 +1389,9 @@ function selfTest() {
       /PatchRegistry\.runJsOnly no longer exists/,
       /DemoPatcher\.unlisted has no row in port\/tools\/patchkit\/classification\.tsv/,
       /classification\.tsv lists DemoPatcher\.gone, which port\/tools does not register/,
-      /target-skips\/wasmgc\.txt must list DemoPatcher\.ok/,
-      /target-skips\/wasmgc\.txt lists DemoPatcher\.kind, whose spec includes wasmgc/,
-      /target-skips\/js\.txt must list DemoPatcher\.unlisted/,
+      /target-skips\/wasmgc\.policy must list DemoPatcher\.ok/,
+      /target-skips\/wasmgc\.policy lists DemoPatcher\.kind, whose spec includes wasmgc/,
+      /target-skips\/js\.policy must list DemoPatcher\.unlisted/,
       /DemoPatcher\.packaged is implemented in the demo domain package and must name its targets/,
       /DemoPatches\.own is implemented in the demo domain package and must name its targets/,
       /DemoPatcher\.kind must name its targets \(js, wasmgc\) in its spec/]) {
