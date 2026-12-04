@@ -497,6 +497,7 @@
         object.released = true;
         pipelineSettled(object, "released");
       }
+      invalidateIndirectBundles(handle);
       objects[handle] = null;
       forgetResource(handle);
       delete gpuBufferMetadata[handle];
@@ -536,7 +537,12 @@
     draws: 0,
     indirectDraws: 0,
     indirectBatches: 0,
+    indirectBundleHits: 0,
+    indirectBundleBuilds: 0,
+    indirectBundleDraws: 0,
+    indirectBundleInvalidations: 0,
     indirectMultiDrawCalls: 0,
+    indirectMultiDrawFailures: 0,
     gpuIndirectGroups: 0,
     gpuIndirectDispatches: 0,
     gpuIndirectFallbacks: 0,
@@ -1051,6 +1057,7 @@
 
   // ---- device -----------------------------------------------------------------------------
 
+  var NATIVE_MULTI_DRAW = "chromium-experimental-multi-draw-indirect";
   var OPTIONAL_FEATURES = [
     "float32-blendable",
     "float32-filterable",
@@ -1098,12 +1105,26 @@
     for (var i = 0; i < OPTIONAL_FEATURES.length; i++) {
       if (adapter.features.has(OPTIONAL_FEATURES[i])) features.push(OPTIONAL_FEATURES[i]);
     }
+    var nativeRequested = false;
+    if (multiDrawIndirectRequested() && adapter.features.has(NATIVE_MULTI_DRAW)) {
+      features.push(NATIVE_MULTI_DRAW);
+      nativeRequested = true;
+    }
     var limits = {};
     for (var j = 0; j < RAISED_LIMITS.length; j++) {
       var name = RAISED_LIMITS[j];
       if (adapter.limits[name] !== undefined) limits[name] = adapter.limits[name];
     }
-    return adapter.requestDevice({label: "gaius", requiredFeatures: features, requiredLimits: limits});
+    var request = {label: "gaius", requiredFeatures: features, requiredLimits: limits};
+    var pending = adapter.requestDevice(request);
+    if (!nativeRequested || !pending || typeof pending.catch !== "function") return pending;
+    // An adapter can advertise an experimental feature that this browser build still refuses to
+    // grant at request time. Keep the standard device instead of failing the whole page.
+    return pending.catch(function (error) {
+      note("multi-draw-indirect request rejected; retrying without it: " + error);
+      var fallback = features.filter(function (name) { return name !== NATIVE_MULTI_DRAW; });
+      return adapter.requestDevice({label: "gaius", requiredFeatures: fallback, requiredLimits: limits});
+    });
   }
 
   function nativeBindGroupEntries(entries) {
@@ -1123,6 +1144,7 @@
     textureFormats = new WeakMap();
     textureExtents = new WeakMap();
     viewExtents = new WeakMap();
+    viewFormats = new WeakMap();
     blit = null;
     clearPipelines = {};
     texturePackPipeline = null;
@@ -1180,6 +1202,7 @@
         var view = source.createView({baseMipLevel: record.baseMip, mipLevelCount: record.mipCount,
           dimension: record.cube ? "cube" : "2d", baseArrayLayer: 0, arrayLayerCount: record.cube ? 6 : 1});
         objects[handle] = view;
+        viewFormats.set(view, textureFormats.get(source));
         var extent = textureExtents.get(source);
         if (extent) viewExtents.set(view, {width: Math.max(1, extent.width >> record.baseMip), height: Math.max(1, extent.height >> record.baseMip)});
       } else if (record.kind === "sampler") {
@@ -1272,6 +1295,7 @@
     G.recovering = true;
     G.stats.deviceRecoveryAttempts++;
     G.status = 1;
+    indirectBundles.clear();
     var replacedDevice = G.device;
     G.device = null;
     G.queue = null;
@@ -1515,6 +1539,7 @@
   G.terminate = function (reason) {
     if (terminated) return false;
     terminated = true;
+    indirectBundles.clear();
     if (surfacePacing) resetPacedSurface();
     recovering = false;
     G.recovering = false;
@@ -2218,6 +2243,7 @@
   var textureFormats = new WeakMap();
   var textureExtents = new WeakMap();
   var viewExtents = new WeakMap();
+  var viewFormats = new WeakMap();
 
   G.createTexture = function (width, height, layers, mips, format, usage, label) {
     var texture = G.device.createTexture({
@@ -2261,6 +2287,7 @@
     });
     var extent = textureExtents.get(texture);
     if (extent) viewExtents.set(view, { width: Math.max(1, extent.width >> baseMip), height: Math.max(1, extent.height >> baseMip) });
+    viewFormats.set(view, textureFormats.get(texture));
     return rememberResource(put(view), {kind: "view", textureHandle: textureHandle, baseMip: baseMip,
       mipCount: mipCount, cube: !!cube});
   };
@@ -3318,6 +3345,7 @@
   };
 
   var multiDrawIndirectSwitch = null;
+  var nativeMultiDrawState = 0;
 
   var gpuIndirectSwitch = null;
   var gpuIndirectHiZSwitch = null;
@@ -3953,28 +3981,162 @@
     return true;
   };
 
+  // Batched indirect replay is on by default so the shipped client benefits without a query
+  // switch. ?gaiusWebGpuMultiDraw=0 and the diagnostic global both keep the record-by-record
+  // control path for A/B runs and for browsers without the experimental entry point.
   function multiDrawIndirectRequested() {
-    if (root.__gaiusWebGpuMultiDraw === true) return true;
+    if (typeof root.__gaiusWebGpuMultiDraw === "boolean") return root.__gaiusWebGpuMultiDraw;
     if (multiDrawIndirectSwitch === null) {
       try {
-        multiDrawIndirectSwitch = new URLSearchParams(root.location ? root.location.search : "")
-          .get("gaiusWebGpuMultiDraw") === "1";
+        var raw = new URLSearchParams(root.location ? root.location.search : "")
+          .get("gaiusWebGpuMultiDraw");
+        multiDrawIndirectSwitch = raw === null || raw === "1" || raw === "true" || raw === "on";
       } catch (_) {
-        multiDrawIndirectSwitch = false;
+        multiDrawIndirectSwitch = true;
       }
     }
     return multiDrawIndirectSwitch;
   }
 
-  // Core WebGPU exposes one indexed indirect record per draw. Experimental render-pass
-  // implementations may expose multiDrawIndexedIndirect; keep it opt-in and retain the
-  // record-by-record path for every standard implementation.
-  function drawIndexedIndirectCommands(buffer, offset, drawCount) {
-    if (drawCount > 1 && multiDrawIndirectRequested()
-        && typeof pass.multiDrawIndexedIndirect === "function") {
-      pass.multiDrawIndexedIndirect(buffer, offset, drawCount, 20);
-      G.stats.indirectMultiDrawCalls++;
+  var indirectBundles = new Map();
+  var INDIRECT_BUNDLE_LIMIT = 16;
+
+  function invalidateIndirectBundles(handle) {
+    indirectBundles.forEach(function (entry, key) {
+      if (entry.dependencies.has(handle)) {
+        indirectBundles.delete(key);
+        G.stats.indirectBundleInvalidations++;
+      }
+    });
+  }
+
+  function indirectBundleLayout() {
+    if (!lastPass || !lastPass.depthStencilAttachment) return null;
+    var depth = lastPass.depthStencilAttachment;
+    // Terrain uses single-sampled views created by this glue and writable depth/stencil.
+    var depthFormat = viewFormats.get(depth.view);
+    if (!depthFormat || depth.depthReadOnly || depth.stencilReadOnly) return null;
+    var colors = lastPass.colorAttachments.map(function (attachment) {
+      return attachment && attachment.view ? viewFormats.get(attachment.view) : null;
+    });
+    if (colors.indexOf(undefined) !== -1) return null;
+    return {colorFormats: colors, depthStencilFormat: depthFormat, sampleCount: 1};
+  }
+
+  function setIndirectBundleBindings(target) {
+    target.setPipeline(get(boundPipelineHandle).pipeline);
+    target.setIndexBuffer(get(boundIndexBufferHandle), boundIndexWide ? "uint32" : "uint16", boundIndexOffset);
+    for (var slot = 0; slot < boundVertexBuffers.length; slot++) {
+      if (boundVertexBuffers[slot]) target.setVertexBuffer(slot, get(boundVertexBuffers[slot]),
+        boundVertexOffsets[slot], boundVertexSizes[slot]);
+    }
+    for (var group = 0; group < boundGroups.length; group++) {
+      if (!boundGroups[group]) continue;
+      var count = boundGroupCounts[group];
+      if (!count) target.setBindGroup(group, get(boundGroups[group]));
+      else {
+        // Use unsigned copies for the encoder overload. Don't touch the shared staged offsets.
+        var dynamic = new Uint32Array(count);
+        for (var i = 0; i < count; i++) dynamic[i] = boundGroupOffsets[group * 16 + i];
+        target.setBindGroup(group, get(boundGroups[group]), dynamic, 0, count);
+      }
+    }
+  }
+
+  function appendIndirectBundleDependency(dependencies, handle) {
+    if (!get(handle)) return false;
+    dependencies.add(handle);
+    var record = resourceRecords[handle];
+    if (record && record.kind === "view") {
+      if (!get(record.textureHandle)) return false;
+      dependencies.add(record.textureHandle);
+    }
+    return true;
+  }
+
+  function replayIndirectBundle(bufferHandle, buffer, offset, drawCount) {
+    if (drawCount < 8 || !boundPipelineHandle || !boundIndexBufferHandle
+        || typeof G.device.createRenderBundleEncoder !== "function"
+        || typeof pass.executeBundles !== "function") return false;
+    var layout = indirectBundleLayout();
+    if (!layout) return false;
+    var pipeline = get(boundPipelineHandle);
+    if (!pipeline || !pipeline.valid || !pipeline.recoveryDesc || pipeline.depthFormat !== layout.depthStencilFormat) return false;
+    var key = [boundPipelineHandle, boundIndexBufferHandle, Number(boundIndexWide), boundIndexOffset,
+      bufferHandle, offset, drawCount, layout.depthStencilFormat, layout.colorFormats, boundVertexBuffers,
+      boundVertexOffsets, boundVertexSizes, boundGroups, boundGroupCounts];
+    for (var group = 0; group < boundGroups.length; group++) {
+      var count = boundGroupCounts[group] || 0;
+      key.push(Array.from(boundGroupOffsets.subarray(group * 16, group * 16 + count)));
+    }
+    key = JSON.stringify(key);
+    var entry = indirectBundles.get(key);
+    if (!entry) {
+      var dependencies = new Set();
+      if (!appendIndirectBundleDependency(dependencies, bufferHandle)
+          || !appendIndirectBundleDependency(dependencies, boundPipelineHandle)
+          || !appendIndirectBundleDependency(dependencies, boundIndexBufferHandle)) return false;
+      for (var slot = 0; slot < boundVertexBuffers.length; slot++) {
+        if (boundVertexBuffers[slot] && !appendIndirectBundleDependency(dependencies, boundVertexBuffers[slot])) return false;
+      }
+      for (var j = 0; j < boundGroups.length; j++) {
+        if (!boundGroups[j]) continue;
+        var record = resourceRecords[boundGroups[j]];
+        if (!record || record.kind !== "bindGroup"
+            || !appendIndirectBundleDependency(dependencies, boundGroups[j])) return false;
+        for (var k = 0; k < record.entries.length; k++) {
+          var binding = record.entries[k];
+          if (!appendIndirectBundleDependency(dependencies, binding.bufferHandle || binding.viewHandle || binding.samplerHandle)) return false;
+        }
+      }
+      if (indirectBundles.size === INDIRECT_BUNDLE_LIMIT) indirectBundles.delete(indirectBundles.keys().next().value);
+      // Admit only a second encounter of the full key. Moving uniform ranges and buffers never
+      // accumulate GPU bundles. The buffer's records are read at execution time in original order.
+      indirectBundles.set(key, {dependencies: dependencies, bundle: null});
+      return false;
+    }
+    if (!entry.bundle) {
+      var bundleEncoder = G.device.createRenderBundleEncoder(layout);
+      setIndirectBundleBindings(bundleEncoder);
+      for (var i = 0; i < drawCount; i++) bundleEncoder.drawIndexedIndirect(buffer, offset + i * 20);
+      entry.bundle = bundleEncoder.finish();
+      G.stats.indirectBundleBuilds++;
     } else {
+      G.stats.indirectBundleHits++;
+    }
+    pass.executeBundles([entry.bundle]);
+    // WebGPU clears pipeline, vertex/index buffers and bind groups after executeBundles.
+    // Restore the tracked pass bindings before another direct draw can use the Java shadow.
+    setIndirectBundleBindings(pass);
+    G.stats.indirectBundleDraws += drawCount;
+    return true;
+  }
+
+  function drawIndexedIndirectCommands(bufferHandle, buffer, offset, drawCount) {
+    var meta = gpuBufferMetadata[bufferHandle];
+    var batch = drawCount > 1 && multiDrawIndirectRequested() && buffer && meta
+      && (meta.usage & 0x100) !== 0 && offset >= 0 && (offset & 3) === 0
+      && drawCount <= Math.floor((meta.size - offset) / 20);
+    var nativeUsed = false;
+    if (batch && nativeMultiDrawState >= 0 && root.__gaiusWebGpuForceIndirectBundle !== true
+        && G.device.features && G.device.features.has(NATIVE_MULTI_DRAW)
+        && typeof pass.multiDrawIndexedIndirect === "function") {
+      // Chromium's optional fourth argument is a GPUBuffer holding the actual draw count.
+      // Pass the exact count as maxDrawCount and omit that buffer and its offset.
+      try {
+        pass.multiDrawIndexedIndirect(buffer, offset, drawCount);
+        nativeMultiDrawState = 1;
+        nativeUsed = true;
+        G.stats.indirectMultiDrawCalls++;
+      } catch (error) {
+        // A browser build can expose the method without the agreed argument shape. Stop trying
+        // it for this device; this batch and every later batch use the bundle/record path.
+        nativeMultiDrawState = -1;
+        G.stats.indirectMultiDrawFailures++;
+        note("multiDrawIndexedIndirect failed; falling back to bundles: " + error);
+      }
+    }
+    if (!nativeUsed && (!batch || !replayIndirectBundle(bufferHandle, buffer, offset, drawCount))) {
       for (var i = 0; i < drawCount; i++) pass.drawIndexedIndirect(buffer, offset + i * 20);
     }
     passHadDraw = true;
@@ -3993,7 +4155,7 @@
       return;
     }
     var buffer = get(bufferHandle);
-    drawIndexedIndirectCommands(buffer, offset, drawCount);
+    drawIndexedIndirectCommands(bufferHandle, buffer, offset, drawCount);
   };
 
   // Fused terrain fast path: apply the pending dynamic offsets and replay one complete
@@ -4020,7 +4182,7 @@
     boundGroupOffsets[2] = o2 | 0;
     boundGroupOffsets[3] = o3 | 0;
     var buffer = get(bufferHandle);
-    drawIndexedIndirectCommands(buffer, offset, drawCount);
+    drawIndexedIndirectCommands(bufferHandle, buffer, offset, drawCount);
   };
 
   G.drawWithOffsets = function (bindGroupHandle, count, o0, o1, o2, o3, vertexCount, instanceCount, firstVertex,
