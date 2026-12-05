@@ -117,7 +117,9 @@ def check_build(report, role, module):
     need([v for k, v in pom if k == 'optimizationlevel'] == ['advanced'] and
          all(v == 'false' for k, v in pom if k in ('fastglobalanalysis', 'fastdependencyanalysis', 'incremental')),
          f'{role}: POM is not true ADVANCED')
-    expected = ((report / 'symbols/classes.wasm.sha256').read_text().strip() if client else opt['output']['sha256'])
+    if not client:
+        need(record['outline']['input'] == opt['output']['sha256'], f'{role}: outlined module is not the optimized one')
+    expected = ((report / 'symbols/classes.wasm.sha256').read_text().strip() if client else record['outline']['output'])
     need(expected == digest(module), f'{role}: shipped module digest mismatch')
 
 
@@ -156,8 +158,14 @@ def build_role(shell, tag, env, base, repo, shader, jdk, profile=PROFILE):
         need(opt['applied'] is True and opt['input']['sha256'] == before and opt['output']['sha256'] == digest(optimized),
              'worker: optimizer did not bind both modules')
         optimized.replace(module)
+        # Binaryen's -Os inlines the once-called chunks of build-wasmgc.sh's outlining back into
+        # TeaVM's huge one-time initialisers, which V8 then compiles with TurboFan for nothing
+        # (~4 GB of compiler memory when the server Worker starts). Outline the optimized module,
+        # as the client's --release build does, and bind the result.
+        run('node', ROOT / 'port/tools/wasm/wasm-outline-init.mjs', module, env=env)
         record = read(report / 'wasm-build.json')
         record['wasmOpt'] = {k: v for k, v in opt.items() if k != 'seconds'}
+        record['outline'] = {'input': opt['output']['sha256'], 'output': digest(module)}
         (report / 'wasm-build.json').write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
         run(*identity, 'write', *args, '--wasm-build', report / 'wasm-build.json', env=env)
     check_build(report, role, module)

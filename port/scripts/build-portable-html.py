@@ -2614,9 +2614,9 @@ def main() -> int:
         payload_scripts = []
         payload_index = {}
         payload_elements = []
-        # Experimental ordering: the page shell and boot script first, payloads after it, each
-        # asset followed by a marker script that releases its decoder.
-        payloads_last = os.environ.get("GAIUS_PORTABLE_PAYLOADS_LAST") == "1"
+        # Page shell and boot script first, payloads after it, each asset followed by a marker
+        # script that releases its decoder (GAIUS_PORTABLE_PAYLOADS_LAST=0 restores payloads first).
+        payloads_last = os.environ.get("GAIUS_PORTABLE_PAYLOADS_LAST", "1") != "0"
         part_chars = payload_part_chars()
         embedded_files: set[Path] = set()
         for name in payload_names:
@@ -2679,7 +2679,8 @@ def main() -> int:
 try {
   const _waits={};
   const _wait=(n)=>_waits[n]||(_waits[n]=(()=>{let r;const p=new Promise(f=>{r=f});return {p,r}})());
-  window.__gaiusPayloadParsed=(n)=>_wait(n).r(true);
+  performance.mark('gaius:portablePrefix');
+  window.__gaiusPayloadParsed=(n)=>{performance.mark('gaius:payloadParsed:'+n);_wait(n).r(true)};
   window.__gaiusPayloadWait=(n)=>_wait(n).p;
   if (!window.__gaiusPayloadsLast) for (const _n of Object.keys(window.__gaiusFilePayloads)) _wait(_n).r(true);
   function _b64decode(name) {

@@ -4489,8 +4489,445 @@ public final class RenderPatches {
         // rotation remains unchanged, so the old captured-frustum path skips
         // applyFrustum and leaves the initial seven chunk columns in the draw list.
         patchSectionOcclusionGraphBrowserLoadedChunkRebuild(node);
+        if (skipBacktrackingLookups && BuildTarget.wasmGc()
+                && !"0".equals(System.getenv("GAIUS_OCCGRAPH_SLICE"))) {
+            patchSectionOcclusionGraphSlicedFullUpdate(node);
+        }
+        boolean slicePatched = skipBacktrackingLookups && BuildTarget.wasmGc()
+                && !"0".equals(System.getenv("GAIUS_OCCGRAPH_SLICE"));
+        boolean occStats = skipBacktrackingLookups && BuildTarget.wasmGc()
+                && "1".equals(System.getenv("GAIUS_OCCGRAPH_STATS"));
+        if (occStats) {
+            patchSectionOcclusionGraphStats(node);
+        }
         writeComputeFrames(node, output);
+        if (slicePatched) {
+            patchRotatingSectionStorageRepositionSkip(jar,
+                    output.resolveSibling("../RotatingSectionStorage.class").normalize());
+        }
+        if (occStats) {
+            patchSectionToNodeMapStats(jar, output.resolveSibling(
+                    "SectionOcclusionGraph$SectionToNodeMap.class"));
+        }
         System.out.println("Patched 26.2 movement occlusion refresh + frustum notify");
+    }
+
+
+    /**
+     * repositionCenter visits every slot of the (2r+1)^2 x Y grid on each section crossing but only
+     * the entering columns change. Skip a (x, z) pair whose slot already holds that coordinate: the
+     * original would find an equal section node and write nothing. The first call (sentinel center)
+     * still runs the full pass.
+     */
+    private static void patchRotatingSectionStorageRepositionSkip(String jar, Path output) throws IOException {
+        String owner = "net/minecraft/client/RotatingSectionStorage";
+        ClassNode node = read(jar, owner + ".class");
+        MethodNode method = find(node, "repositionCenter", "(Lnet/minecraft/core/SectionPos;)Z");
+        VarInsnNode zStore = null;
+        for (AbstractInsnNode insn : method.instructions.toArray()) {
+            if (insn instanceof VarInsnNode var && var.getOpcode() == Opcodes.ISTORE && var.var == 7) {
+                if (zStore != null) {
+                    throw new IllegalStateException("repositionCenter z store shape changed");
+                }
+                zStore = var;
+            }
+        }
+        IincInsnNode zNext = null;
+        for (AbstractInsnNode insn : method.instructions.toArray()) {
+            if (insn instanceof IincInsnNode inc && inc.var == 6 && inc.incr == 1) {
+                if (zNext != null) {
+                    throw new IllegalStateException("repositionCenter z increment shape changed");
+                }
+                zNext = inc;
+            }
+        }
+        if (zStore == null || zNext == null || method.maxLocals > 13) {
+            throw new IllegalStateException("repositionCenter shape changed");
+        }
+        int oldValid = 13;
+        int oldMinX = 14;
+        int oldMinZ = 15;
+        method.maxLocals = 16;
+        String pos = "net/minecraft/core/SectionPos";
+        InsnList head = new InsnList();
+        head.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        head.add(new FieldInsnNode(Opcodes.GETFIELD, owner, "centerSectionPos", "L" + pos + ";"));
+        head.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, pos, "x", "()I", false));
+        head.add(new LdcInsnNode(Integer.MIN_VALUE));
+        LabelNode sentinel = new LabelNode();
+        LabelNode headDone = new LabelNode();
+        head.add(new JumpInsnNode(Opcodes.IF_ICMPEQ, sentinel));
+        head.add(new InsnNode(Opcodes.ICONST_1));
+        head.add(new JumpInsnNode(Opcodes.GOTO, headDone));
+        head.add(sentinel);
+        head.add(new InsnNode(Opcodes.ICONST_0));
+        head.add(headDone);
+        head.add(new VarInsnNode(Opcodes.ISTORE, oldValid));
+        for (int i = 0; i < 2; i++) {
+            head.add(new VarInsnNode(Opcodes.ALOAD, 0));
+            head.add(new FieldInsnNode(Opcodes.GETFIELD, owner, "centerSectionPos", "L" + pos + ";"));
+            head.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, pos, i == 0 ? "x" : "z", "()I", false));
+            head.add(new VarInsnNode(Opcodes.ALOAD, 0));
+            head.add(new FieldInsnNode(Opcodes.GETFIELD, owner, "radius", "I"));
+            head.add(new InsnNode(Opcodes.ISUB));
+            head.add(new VarInsnNode(Opcodes.ISTORE, i == 0 ? oldMinX : oldMinZ));
+        }
+        method.instructions.insert(head);
+        LabelNode cont = new LabelNode();
+        LabelNode skip = new LabelNode();
+        InsnList test = new InsnList();
+        test.add(new VarInsnNode(Opcodes.ILOAD, oldValid));
+        test.add(new JumpInsnNode(Opcodes.IFEQ, cont));
+        int[][] axes = {{oldMinX, 4, 5}, {oldMinZ, 6, 7}};
+        for (int[] axis : axes) {
+            test.add(new VarInsnNode(Opcodes.ILOAD, axis[0]));
+            test.add(new VarInsnNode(Opcodes.ILOAD, axis[1]));
+            test.add(new VarInsnNode(Opcodes.ILOAD, axis[0]));
+            test.add(new InsnNode(Opcodes.ISUB));
+            test.add(new VarInsnNode(Opcodes.ALOAD, 0));
+            test.add(new FieldInsnNode(Opcodes.GETFIELD, owner, "sectionGridSizeXZ", "I"));
+            test.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "java/lang/Math", "floorMod", "(II)I", false));
+            test.add(new InsnNode(Opcodes.IADD));
+            test.add(new VarInsnNode(Opcodes.ILOAD, axis[2]));
+            test.add(new JumpInsnNode(Opcodes.IF_ICMPNE, cont));
+        }
+        test.add(new JumpInsnNode(Opcodes.GOTO, skip));
+        test.add(cont);
+        method.instructions.insert(zStore, test);
+        method.instructions.insertBefore(zNext, skip);
+        method.maxStack = Math.max(method.maxStack, 6);
+        writeComputeFrames(node, output);
+        System.out.println("Patched 26.3 RotatingSectionStorage.repositionCenter unchanged-slot skip");
+    }
+
+    private static final String OCC_SLICE = "dev/gaius/browser/BrowserOccGraphIncremental";
+    private static final String OCC_GRAPH = "net/minecraft/client/renderer/SectionOcclusionGraph";
+    private static final String OCC_STATE = OCC_GRAPH + "$GraphState";
+    private static final String OCC_VIEW = "net/minecraft/client/renderer/ViewArea";
+    private static final String OCC_VIEW_DESC = "L" + OCC_VIEW + ";";
+    private static final String OCC_CAMERA = "net/minecraft/client/renderer/state/level/CameraRenderState";
+
+    /** Whether {@code insn} sits between the runUpdates argument setup start and its call. */
+    private static boolean runArgs(MethodNode method, AbstractInsnNode start, AbstractInsnNode call,
+            AbstractInsnNode insn) {
+        int s = method.instructions.indexOf(start);
+        int c = method.instructions.indexOf(call);
+        int i = method.instructions.indexOf(insn);
+        return i > s && i < c;
+    }
+
+    /**
+     * Let the full rebuild lambda park its walk and resume on later updates (see
+     * BrowserOccGraphIncremental). The walk, its cloned inputs and the publish step are unchanged.
+     */
+    private static void patchSectionOcclusionGraphSlicedFullUpdate(ClassNode node) {
+        // runUpdates: yield at the loop head, where only heap state (queue, storage) is live.
+        MethodNode run = find(node, "runUpdates",
+                "(L" + OCC_GRAPH + "$GraphStorage;Lnet/minecraft/world/phys/Vec3;Ljava/util/Queue;Z"
+                        + "Ljava/util/function/Consumer;"
+                        + "Lit/unimi/dsi/fastutil/longs/LongOpenHashSet;"
+                        + "Lit/unimi/dsi/fastutil/longs/LongOpenHashSet;)V");
+        AbstractInsnNode head = null;
+        int heads = 0;
+        for (AbstractInsnNode insn : run.instructions.toArray()) {
+            if (insn instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKEINTERFACE
+                    && call.owner.equals("java/util/Queue") && call.name.equals("isEmpty")) {
+                AbstractInsnNode load = previousOpcode(insn);
+                if (load instanceof VarInsnNode var && var.getOpcode() == Opcodes.ALOAD && var.var == 3
+                        && nextOpcode(insn).getOpcode() == Opcodes.IFNE) {
+                    head = load;
+                    heads++;
+                }
+            }
+        }
+        if (heads != 1) {
+            throw new IllegalStateException("runUpdates loop head shape changed: " + heads);
+        }
+        InsnList yield = new InsnList();
+        LabelNode go = new LabelNode();
+        yield.add(new VarInsnNode(Opcodes.ALOAD, 3));
+        yield.add(new MethodInsnNode(Opcodes.INVOKESTATIC, OCC_SLICE, "shouldYield",
+                "(Ljava/util/Queue;)Z", false));
+        yield.add(new JumpInsnNode(Opcodes.IFEQ, go));
+        yield.add(new InsnNode(Opcodes.RETURN));
+        yield.add(go);
+        run.instructions.insertBefore(head, yield);
+        run.maxStack = Math.max(run.maxStack, 2);
+
+        // scheduleFullUpdate: wait for a parked job like vanilla waits for the old Future, and
+        // remember the lambda so the parked job can be resumed.
+        MethodNode schedule = find(node, "scheduleFullUpdate",
+                "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V");
+        InsnList wait = new InsnList();
+        LabelNode free = new LabelNode();
+        wait.add(new MethodInsnNode(Opcodes.INVOKESTATIC, OCC_SLICE, "busy", "()Z", false));
+        wait.add(new JumpInsnNode(Opcodes.IFEQ, free));
+        wait.add(new InsnNode(Opcodes.RETURN));
+        wait.add(free);
+        schedule.instructions.insert(wait);
+        InvokeDynamicInsnNode runnable = null;
+        for (AbstractInsnNode insn : schedule.instructions.toArray()) {
+            if (insn instanceof InvokeDynamicInsnNode indy && indy.desc.endsWith(")Ljava/lang/Runnable;")) {
+                if (runnable != null) {
+                    throw new IllegalStateException("scheduleFullUpdate has several Runnable lambdas");
+                }
+                runnable = indy;
+            }
+        }
+        if (runnable == null) {
+            throw new IllegalStateException("scheduleFullUpdate Runnable lambda not found");
+        }
+        InsnList remember = new InsnList();
+        remember.add(new InsnNode(Opcodes.DUP));
+        remember.add(new MethodInsnNode(Opcodes.INVOKESTATIC, OCC_SLICE, "remember",
+                "(Ljava/lang/Runnable;)V", false));
+        schedule.instructions.insert(runnable, remember);
+        schedule.maxStack = Math.max(schedule.maxStack, 4);
+
+        // The full-update lambda: resume a parked walk, and publish only when the walk finished.
+        MethodNode full = find(node, "lambda$scheduleFullUpdate$0",
+                "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;"
+                        + "Lit/unimi/dsi/fastutil/longs/LongOpenHashSet;"
+                        + "Lit/unimi/dsi/fastutil/longs/LongOpenHashSet;)V");
+        MethodInsnNode runCall = null;
+        for (AbstractInsnNode insn : full.instructions.toArray()) {
+            if (insn instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKEVIRTUAL
+                    && call.owner.equals(OCC_GRAPH) && call.name.equals("runUpdates")) {
+                if (runCall != null) {
+                    throw new IllegalStateException("full update calls runUpdates twice");
+                }
+                runCall = call;
+            }
+        }
+        if (runCall == null) {
+            throw new IllegalStateException("full update runUpdates call not found");
+        }
+        // First instruction of the runUpdates argument setup: ALOAD 0, ALOAD 4, GETFIELD storage.
+        AbstractInsnNode argStart = null;
+        for (AbstractInsnNode insn = runCall; insn != null; insn = insn.getPrevious()) {
+            if (insn instanceof FieldInsnNode field && field.name.equals("storage")
+                    && field.owner.equals(OCC_STATE)) {
+                argStart = previousOpcode(previousOpcode(field));
+                break;
+            }
+        }
+        if (!(argStart instanceof VarInsnNode self) || self.getOpcode() != Opcodes.ALOAD || self.var != 0) {
+            throw new IllegalStateException("full update runUpdates argument shape changed");
+        }
+        LabelNode fresh = new LabelNode();
+        LabelNode walk = new LabelNode();
+        LabelNode resumeWalk = new LabelNode();
+        int modeLocal = full.maxLocals++;
+        InsnList resume = new InsnList();
+        resume.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        resume.add(new FieldInsnNode(Opcodes.GETFIELD, OCC_GRAPH, "viewArea", OCC_VIEW_DESC));
+        resume.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, OCC_VIEW, "getCameraSectionPos",
+                "()Lnet/minecraft/core/SectionPos;", false));
+        resume.add(new MethodInsnNode(Opcodes.INVOKESTATIC, OCC_SLICE, "mode",
+                "(Ljava/lang/Object;)I", false));
+        resume.add(new VarInsnNode(Opcodes.ISTORE, modeLocal));
+        resume.add(new VarInsnNode(Opcodes.ILOAD, modeLocal));
+        resume.add(new JumpInsnNode(Opcodes.IFEQ, fresh));
+        resume.add(new VarInsnNode(Opcodes.ILOAD, modeLocal));
+        resume.add(new InsnNode(Opcodes.ICONST_2));
+        resume.add(new JumpInsnNode(Opcodes.IF_ICMPNE, resumeWalk));
+        // The ViewArea re-centred under the parked walk: drop it and ask for a new full update.
+        resume.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        resume.add(new InsnNode(Opcodes.ACONST_NULL));
+        resume.add(new FieldInsnNode(Opcodes.PUTFIELD, OCC_GRAPH, "nextSectionsToPropagateFrom",
+                "Ljava/util/concurrent/BlockingQueue;"));
+        resume.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        resume.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, OCC_GRAPH, "invalidate", "()V", false));
+        resume.add(new InsnNode(Opcodes.RETURN));
+        resume.add(resumeWalk);
+        resume.add(new MethodInsnNode(Opcodes.INVOKESTATIC, OCC_SLICE, "state",
+                "()Ljava/lang/Object;", false));
+        resume.add(new TypeInsnNode(Opcodes.CHECKCAST, OCC_STATE));
+        resume.add(new VarInsnNode(Opcodes.ASTORE, 4));
+        resume.add(new MethodInsnNode(Opcodes.INVOKESTATIC, OCC_SLICE, "queue",
+                "()Ljava/lang/Object;", false));
+        resume.add(new TypeInsnNode(Opcodes.CHECKCAST, "java/util/ArrayDeque"));
+        resume.add(new VarInsnNode(Opcodes.ASTORE, 5));
+        resume.add(new JumpInsnNode(Opcodes.GOTO, walk));
+        resume.add(fresh);
+        full.instructions.insert(resume);
+        InsnList enter = new InsnList();
+        enter.add(walk);
+        enter.add(new VarInsnNode(Opcodes.ALOAD, 5));
+        enter.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        enter.add(new FieldInsnNode(Opcodes.GETFIELD, OCC_GRAPH, "viewArea", OCC_VIEW_DESC));
+        enter.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, OCC_VIEW, "getCameraSectionPos",
+                "()Lnet/minecraft/core/SectionPos;", false));
+        enter.add(new VarInsnNode(Opcodes.ALOAD, 1));
+        enter.add(new FieldInsnNode(Opcodes.GETFIELD, OCC_CAMERA, "pos", "Lnet/minecraft/world/phys/Vec3;"));
+        enter.add(new VarInsnNode(Opcodes.ALOAD, 1));
+        enter.add(new FieldInsnNode(Opcodes.GETFIELD, OCC_CAMERA, "smartCull", "Z"));
+        enter.add(new MethodInsnNode(Opcodes.INVOKESTATIC, OCC_SLICE, "enter",
+                "(Ljava/util/Queue;Ljava/lang/Object;Lnet/minecraft/world/phys/Vec3;Z)V", false));
+        full.instructions.insertBefore(argStart, enter);
+        // runUpdates must see the camera the walk started with, not a later frame's.
+        int heldArgs = 0;
+        for (AbstractInsnNode insn : full.instructions.toArray()) {
+            if (insn instanceof FieldInsnNode field && field.getOpcode() == Opcodes.GETFIELD
+                    && field.owner.equals(OCC_CAMERA) && runArgs(full, argStart, runCall, insn)) {
+                if (field.name.equals("pos")) {
+                    full.instructions.insert(field, new MethodInsnNode(Opcodes.INVOKESTATIC, OCC_SLICE, "pos",
+                            "(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/phys/Vec3;", false));
+                    heldArgs++;
+                } else if (field.name.equals("smartCull")) {
+                    full.instructions.insert(field, new MethodInsnNode(Opcodes.INVOKESTATIC, OCC_SLICE, "smart",
+                            "(Z)Z", false));
+                    heldArgs++;
+                }
+            }
+        }
+        if (heldArgs != 2) {
+            throw new IllegalStateException("full update camera arguments shape changed: " + heldArgs);
+        }
+        InsnList leave = new InsnList();
+        LabelNode publish = new LabelNode();
+        leave.add(new VarInsnNode(Opcodes.ALOAD, 5));
+        leave.add(new VarInsnNode(Opcodes.ALOAD, 4));
+        leave.add(new MethodInsnNode(Opcodes.INVOKESTATIC, OCC_SLICE, "leave",
+                "(Ljava/util/Queue;Ljava/lang/Object;)Z", false));
+        leave.add(new JumpInsnNode(Opcodes.IFNE, publish));
+        leave.add(new InsnNode(Opcodes.RETURN));
+        leave.add(publish);
+        full.instructions.insert(runCall, leave);
+        full.maxStack = Math.max(full.maxStack, 3);
+
+        // update(): resume the parked job just before runPartialUpdate reads the current graph.
+        MethodNode update = find(node, "update",
+                "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;"
+                        + "ILnet/minecraft/client/renderer/state/level/ChunkLoadingRenderState;)V");
+        update.instructions.insert(new MethodInsnNode(Opcodes.INVOKESTATIC, OCC_SLICE,
+                "frameStart", "()V", false));
+        MethodInsnNode partial = null;
+        for (AbstractInsnNode insn : update.instructions.toArray()) {
+            if (insn instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKEVIRTUAL
+                    && call.owner.equals(OCC_GRAPH) && call.name.equals("runPartialUpdate")) {
+                if (partial != null) {
+                    throw new IllegalStateException("update calls runPartialUpdate twice");
+                }
+                partial = call;
+            }
+        }
+        if (partial == null) {
+            throw new IllegalStateException("update runPartialUpdate call not found");
+        }
+        AbstractInsnNode receiver = partial;
+        for (int i = 0; i < 4; i++) {
+            receiver = previousOpcode(receiver);
+        }
+        if (!(receiver instanceof VarInsnNode load) || load.getOpcode() != Opcodes.ALOAD || load.var != 0) {
+            throw new IllegalStateException("update runPartialUpdate receiver shape changed");
+        }
+        update.instructions.insertBefore(receiver, new MethodInsnNode(Opcodes.INVOKESTATIC, OCC_SLICE,
+                "pump", "()V", false));
+
+        // waitAndReset: drop a parked walk over the old ViewArea.
+        MethodNode reset = find(node, "waitAndReset", "(Lnet/minecraft/client/renderer/ViewArea;)V");
+        InsnList cancel = new InsnList();
+        LabelNode none = new LabelNode();
+        cancel.add(new MethodInsnNode(Opcodes.INVOKESTATIC, OCC_SLICE, "cancel", "()Z", false));
+        cancel.add(new JumpInsnNode(Opcodes.IFEQ, none));
+        cancel.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        cancel.add(new InsnNode(Opcodes.ACONST_NULL));
+        cancel.add(new FieldInsnNode(Opcodes.PUTFIELD, OCC_GRAPH, "nextSectionsToPropagateFrom",
+                "Ljava/util/concurrent/BlockingQueue;"));
+        cancel.add(none);
+        reset.instructions.insert(cancel);
+        reset.maxStack = Math.max(reset.maxStack, 2);
+        System.out.println("Patched 26.3 time-sliced occlusion full update");
+    }
+
+    private static final String OCC_STATS = "dev/gaius/browser/BrowserOccGraphStats";
+
+    private static InsnList occCall(String name) {
+        InsnList list = new InsnList();
+        list.add(new MethodInsnNode(Opcodes.INVOKESTATIC, OCC_STATS, name, "()V", false));
+        return list;
+    }
+
+    private static void occBeforeReturns(MethodNode method, String name) {
+        for (AbstractInsnNode insn : method.instructions.toArray()) {
+            if (insn.getOpcode() == Opcodes.RETURN) {
+                method.instructions.insertBefore(insn, occCall(name));
+            }
+        }
+    }
+
+    private static void occBeforeInvoke(MethodNode method, String owner, String callName, String hook) {
+        int n = 0;
+        for (AbstractInsnNode insn : method.instructions.toArray()) {
+            if (insn instanceof MethodInsnNode call && call.owner.equals(owner)
+                    && call.name.equals(callName)) {
+                method.instructions.insertBefore(insn, occCall(hook));
+                n++;
+            }
+        }
+        if (n == 0) {
+            throw new IllegalStateException("occ stats: " + callName + " not found in " + method.name);
+        }
+    }
+
+    /** Measurement-only counters (GAIUS_OCCGRAPH_STATS=1); no behavior change. */
+    private static void patchSectionOcclusionGraphStats(ClassNode node) {
+        String graph = "net/minecraft/client/renderer/SectionOcclusionGraph";
+        MethodNode update = find(node, "update",
+                "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;"
+                        + "ILnet/minecraft/client/renderer/state/level/ChunkLoadingRenderState;)V");
+        InsnList head = new InsnList();
+        head.add(new VarInsnNode(Opcodes.ALOAD, 1));
+        head.add(new FieldInsnNode(Opcodes.GETFIELD,
+                "net/minecraft/client/renderer/state/level/CameraRenderState",
+                "isFrustumCaptured", "Z"));
+        head.add(new MethodInsnNode(Opcodes.INVOKESTATIC, OCC_STATS, "update", "(Z)V", false));
+        update.instructions.insert(head);
+        update.maxStack = Math.max(update.maxStack, 2);
+        find(node, "invalidate", "()V").instructions.insert(occCall("invalidateAny"));
+        occBeforeInvoke(find(node, "invalidateIfNeeded",
+                "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;I)V"),
+                graph, "invalidate", "invalidateCamera");
+        occBeforeInvoke(find(node, "updateLoadedChunks",
+                "(Lit/unimi/dsi/fastutil/longs/LongOpenHashSet;"
+                        + "Lit/unimi/dsi/fastutil/longs/LongOpenHashSet;)V"),
+                graph, "invalidate", "invalidateLoaded");
+        MethodNode full = find(node, "lambda$scheduleFullUpdate$0",
+                "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;"
+                        + "Lit/unimi/dsi/fastutil/longs/LongOpenHashSet;"
+                        + "Lit/unimi/dsi/fastutil/longs/LongOpenHashSet;)V");
+        full.instructions.insert(occCall("fullBegin"));
+        occBeforeReturns(full, "fullEnd");
+        MethodNode partial = find(node, "runPartialUpdate",
+                "(Lnet/minecraft/client/renderer/state/level/CameraRenderState;"
+                        + "Lit/unimi/dsi/fastutil/longs/LongSet;)V");
+        partial.instructions.insert(occCall("partialBegin"));
+        occBeforeReturns(partial, "partialEnd");
+        MethodNode run = find(node, "runUpdates",
+                "(Lnet/minecraft/client/renderer/SectionOcclusionGraph$GraphStorage;"
+                        + "Lnet/minecraft/world/phys/Vec3;Ljava/util/Queue;Z"
+                        + "Ljava/util/function/Consumer;"
+                        + "Lit/unimi/dsi/fastutil/longs/LongOpenHashSet;"
+                        + "Lit/unimi/dsi/fastutil/longs/LongOpenHashSet;)V");
+        run.instructions.insert(occCall("runUpdates"));
+        occBeforeInvoke(run, "java/util/Queue", "poll", "node");
+        MethodNode rel = find(node, "getRelativeFrom",
+                "(JLnet/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection;"
+                        + "Lnet/minecraft/core/Direction;)"
+                        + "Lnet/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection;");
+        rel.instructions.insert(occCall("edge"));
+        occBeforeInvoke(rel, "net/minecraft/client/renderer/ViewArea", "getRenderSection", "lookup");
+    }
+
+    private static void patchSectionToNodeMapStats(String jar, Path output) throws IOException {
+        String owner = "net/minecraft/client/renderer/SectionOcclusionGraph$SectionToNodeMap";
+        String graph = "net/minecraft/client/renderer/SectionOcclusionGraph";
+        String section = "net/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection";
+        ClassNode node = read(jar, owner + ".class");
+        find(node, "get", "(L" + section + ";)L" + graph + "$Node;").instructions.insert(occCall("mapGet"));
+        find(node, "put", "(L" + section + ";L" + graph + "$Node;)V").instructions.insert(occCall("mapPut"));
+        writeComputeFrames(node, output);
     }
 
     /** Keep graph invalidation opt-in and at section granularity for browser camera motion. */

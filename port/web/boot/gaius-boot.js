@@ -687,6 +687,12 @@
   // owns the stream so a portable/file page does not retain both compressed and executable bytes.
   function releaseClientPayload(name) {
     if (name !== "classes.wasm") return;
+    releaseConsumedPayload(name);
+  }
+
+  // Drops the cached bytes of a payload that is consumed exactly once (the sound pack, the
+  // compressed core pack), so the page keeps one copy of what Java reads, not two.
+  function releaseConsumedPayload(name) {
     filePayloadLoads.delete(name);
     try {
       if (global.__gaiusPortablePayloadBytes) delete global.__gaiusPortablePayloadBytes[name];
@@ -2095,6 +2101,7 @@
             // promise so its temporary response bytes can be collected while the indexed
             // decoded pack remains available to Java.
             try { global.__gaiusVanillaAssetsCompressedPromise = null; } catch (_) {}
+            if (isPortable()) releaseConsumedPayload("vanilla-assets.pack.gz");
             resolve(value);
           }, () => resolve(null));
         }
@@ -2186,7 +2193,12 @@
     soundLoadStarted = true;
     // A portable page embeds the pack as a file payload (no sibling URL to fetch).
     const soundBytes = isPortable() && hasFilePayload("vanilla-sounds.pack")
-      ? filePayload("vanilla-sounds.pack").then((bytes) => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength))
+      ? filePayload("vanilla-sounds.pack").then((bytes) => {
+        const exact = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength;
+        const buffer = exact ? bytes.buffer : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        releaseConsumedPayload("vanilla-sounds.pack");
+        return buffer;
+      })
       : global.fetch(assetUrl("vanilla-sounds.pack"), {cache: "force-cache"}).then((response) => {
         if (!response.ok) throw new Error("HTTP " + response.status + " while loading the sound pack");
         return response.arrayBuffer();

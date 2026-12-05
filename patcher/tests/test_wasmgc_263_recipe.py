@@ -161,6 +161,10 @@ class RecipeTest(unittest.TestCase):
             put(args[4], body)
             put(args[6], {**opt, 'seconds': 2})
             self.events.append('opt')
+        elif command == 'wasm-outline-init.mjs':
+            self.assertFalse(client)
+            self.assertEqual(module, args[2])
+            self.events.append('outline')
         elif command == 'gaius_build_identity.py':
             if args[2] == 'write':
                 self.assertFalse(client)
@@ -212,7 +216,7 @@ class RecipeTest(unittest.TestCase):
     def test_stages_wasm_roles_only(self):
         recipe.release('bash')
         self.assertEqual(self.events, ['hotpath', 'client', 'verify', 'compat', 'singleplayer-worker',
-                                       'opt', 'write', 'verify', 'features-kernels', 'stage', 'mirror'])
+                                       'opt', 'outline', 'write', 'verify', 'features-kernels', 'stage', 'mirror'])
         self.assertEqual((self.overlay / 'libraries' / recipe.GUAVA).read_text(), 'original')
         self.assertEqual((self.overlay / 'client-named-26.3-gaius.jar').read_text(), 'fixture')
         self.assertTrue((self.dist / 'Gaius.html').is_file())
