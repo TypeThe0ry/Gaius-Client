@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {spawn} from 'node:child_process';
 import net from 'node:net';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -34,7 +36,7 @@ try {
     xvfb.stdout.on('data', data => { output += data.toString(); const match = output.match(/\d+/); if (match) { clearTimeout(timeout); resolve(':' + match[0]); } });
     xvfb.once('exit', code => reject(new Error(`Xvfb exited: ${code}`)));
   });
-  const profile = `/data/scratch/rd32-trace-chrome-${process.pid}`;
+  const profile = join(tmpdir(), `rd32-trace-chrome-${process.pid}`);
   const chrome = spawn('google-chrome', ['--no-sandbox', '--no-first-run', '--no-default-browser-check',
     '--disable-background-networking', '--disable-extensions', '--enable-unsafe-webgpu',
     '--remote-allow-origins=*', `--remote-debugging-port=${debugPort}`, `--user-data-dir=${profile}`,

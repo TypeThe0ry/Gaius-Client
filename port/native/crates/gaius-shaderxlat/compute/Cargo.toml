@@ -1,0 +1,15 @@
+[package]
+name = "gaius-shaderxlat-compute-wasm"
+description = "Opt-in SPIR-V compute translator for shader packs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+gaius-kernel-abi.workspace = true
+gaius-shaderxlat = { path = ".." }
+naga = { version = "=30.0.1", default-features = false }

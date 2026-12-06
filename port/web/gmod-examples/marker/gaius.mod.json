@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "id": "gaius-marker",
+  "version": "1.0.0",
+  "gameProfiles": ["26.3"],
+  "apiVersion": 1,
+  "side": "client",
+  "depends": [],
+  "conflicts": [],
+  "capabilities": [
+    {"id":"hud.draw", "required":true},
+    {"id":"input.bind", "required":false},
+    {"id":"storage.local", "required":false}
+  ],
+  "resources": ["assets/gaius-marker/lang/en_us.json", "assets/gaius-marker/icons/diamond.json"],
+  "entrypoints": {
+    "hud": [{"type":"icon", "path":"assets/gaius-marker/icons/diamond.json"}, {"type":"text", "label":"marker"}],
+    "keys": [{"type":"toggle", "key":"Alt+Shift+Digit9"}]
+  }
+}

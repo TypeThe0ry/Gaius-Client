@@ -495,6 +495,9 @@ public final class MinecraftClientPatcher {
                 "net/minecraft/client/renderer/chunk/RenderSectionRegion.class")));
         PatchRegistry.run("MinecraftClientPatcher.patchSectionCompilerBrowserDirectRelativeCoordinates", "PERF js wasmgc", () -> MeshPatches.patchSectionCompilerBrowserDirectRelativeCoordinates(args[0], root.resolve(
                 "net/minecraft/client/renderer/chunk/SectionCompiler.class")));
+        if (Boolean.getBoolean("gaius.shader2")) {
+            PatchRegistry.run("MinecraftClientPatcher.patchShader2BlockAttributes", "REQUIRED js wasmgc", () -> dev.gaius.tools.patches.mesh.Shader2Patches.patch(args[0], root));
+        }
         PatchRegistry.run("MinecraftClientPatcher.patchSectionNeighborReadiness", "REQUIRED js wasmgc", () -> MeshPatches.patchSectionNeighborReadiness(args[0], root, minecraftVersion));
         PatchRegistry.run("MinecraftClientPatcher.patchSectionRenderDispatcherBrowserThrottles", "REQUIRED js wasmgc", () -> MeshPatches.patchSectionRenderDispatcherBrowserThrottles(args[0], root.resolve(
                 "net/minecraft/client/renderer/chunk/SectionRenderDispatcher.class")));

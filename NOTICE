@@ -3,7 +3,8 @@ Copyright (c) 2026 TypeTheory
 Licensed under the MIT License (see LICENSE).
 
 This public source repository contains Gaius-authored source code, patches,
-build scripts, version profiles, and metadata only.
+build scripts, version profiles, metadata, and the limited Apache-2.0-derived
+shader2 GLSL adapter files listed below.
 
 Per repository policy, third-party-derived source overrides (TeaVM / Apache
 Harmony, Gson, SLF4J, jopt-simple, LWJGL, mojang-logging), vendored test
@@ -94,7 +95,8 @@ Build-time library dependency used by client profiles, not included in this tree
 Rust WebAssembly runtime dependencies (build-time crates.io dependencies)
 The following registry crates occur in the normal wasm32 dependency graphs of
 the gaius-light-wasm, gaius-mesher-wasm, gaius-noise-wasm, gaius-png-wasm,
-gaius-worldgen-wasm, and gaius-shaderxlat-wasm packages. They are resolved at
+gaius-worldgen-wasm, gaius-shaderxlat-wasm, and gaius-shaderxlat-compute-wasm
+packages. They are resolved at
 build time from port/native/Cargo.lock and are not vendored in this repository.
 Versions and license expressions are recorded from port/native/Cargo.lock and
 the cached crate manifests used by the build.
@@ -152,3 +154,23 @@ License text index
 - LICENSES/Zlib.txt — zlib License
 - LICENSES/Unicode-3.0.txt — Unicode License Version 3
 - LICENSES/Rust-wasm-notices.txt — upstream license notices for the 39 runtime crates
+
+Shader packs are obtained separately by users, including through Modrinth. No shader pack ZIP is bundled.
+
+Included third-party-derived source files
+
+minecraft-web (chiikabu/webcraft) — Apache-2.0
+Copyright 2026 chiikabu (https://github.com/chiikabu)
+Upstream: https://github.com/chiikabu/webcraft (commit 50c83143)
+License text: LICENSES/Apache-2.0.txt
+The following four files under port/tools/shader2/adapter/src/dev/gaius/shader2/glsl/
+are derived from chiikabu/webcraft (commit 50c83143) and modified by Gaius (package
+renamed to dev.gaius.shader2.glsl; original attribution and modification notices
+retained in their source headers):
+- port/tools/shader2/adapter/src/dev/gaius/shader2/glsl/GlslDerivativeHoist.java
+- port/tools/shader2/adapter/src/dev/gaius/shader2/glsl/GlslFixer.java
+- port/tools/shader2/adapter/src/dev/gaius/shader2/glsl/GlslPreprocessor.java
+- port/tools/shader2/adapter/src/dev/gaius/shader2/glsl/GlslTranslator.java
+port/overrides/client/src/shader2/java/dev/gaius/browser/Shader2Pack.java (Gaius-
+authored, MIT) invokes GlslPreprocessor and GlslTranslator at runtime when opt-in
+shader2 builds (GAIUS_SHADER2=1) are enabled and references this NOTICE entry.

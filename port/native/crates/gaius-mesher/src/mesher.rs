@@ -183,6 +183,8 @@ pub(crate) fn quad_shape(g: &[f32; 12], dir: usize, collision_full: bool) -> Qua
 }
 
 pub(crate) struct Mesher<'s, 'j, 'a> {
+    /// Shader-pack tag of the state whose fluid is being tesselated (0 = none).
+    pub fluid_tag: u16,
     pub t: &'s ModelTable,
     pub ids: &'s [u32],
     pub light: &'a [u8],
@@ -541,12 +543,24 @@ impl<'s> Mesher<'s, '_, '_> {
                 color: colors[k],
                 u: uv[2 * k],
                 v: uv[2 * k + 1],
-                light: light_with_emission(lights[k], emission),
+                light: light_with_emission(lights[k], emission) | tag_bits(st.tag, q.direction),
             };
         }
         let layer = if place.force_solid { LAYER_SOLID } else { q.layer };
         self.out.quad(layer, &v);
     }
+}
+
+/// Opt-in shader packs: block-id table index and face in the unused high bits of the packed light.
+/// bits 8..10 face + 1 (1 down, 2 up, 3 north, 4 south, 5 west, 6 east), bits 11..15 index low 5,
+/// bits 24..31 index high 8. Zero for untagged states, so default output is unchanged.
+#[inline]
+pub fn tag_bits(tag: u16, direction: u8) -> i32 {
+    if tag == 0 {
+        return 0;
+    }
+    let idx = tag as i32;
+    (idx & 31) << 11 | ((idx >> 5) & 255) << 24 | ((direction as i32) + 1) << 8
 }
 
 /// Where the block being tesselated sits.
@@ -628,6 +642,7 @@ pub fn mesh_section(table: &ModelTable, job: &SectionJob<'_>, scratch: &mut Scra
     let mut non_air = 0u32;
     {
         let mut m = Mesher {
+            fluid_tag: 0,
             t: table,
             ids,
             light: job.light,

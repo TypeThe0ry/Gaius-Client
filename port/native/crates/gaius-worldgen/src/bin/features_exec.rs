@@ -3,7 +3,7 @@
 //! length and the `FDF1` diff (length 0 = the chunk is declined and the Java suffix runs).
 //!
 //! ```text
-//! gaius-features-exec --profile <profile> --gfir <image> [--mode strict|partial] [--trace <file>] [--full "x,z;x,z"]
+//! gaius-features-exec --profile <profile> --gfir <image> [--mode strict|partial] [--check-heightmaps] [--trace <file>] [--full "x,z;x,z"]
 //! gaius-features-exec --profile <profile> --gfir <image> --print-skip        # placed features without a Rust body
 //! gaius-features-exec --profile <profile> --gfir <image> --bench <dir> [--repeat N] [--mode ...] [--diff-dir <dir>]
 //!                                    # time every `*.fsn1` frame of <dir>, optionally keeping the diff of the first round
@@ -21,6 +21,8 @@ struct Options {
     profile: String,
     gfir: String,
     mode: Mode,
+    check_heightmaps: bool,
+    check_diff: bool,
     trace: Option<String>,
     full: Vec<(i32, i32)>,
     print_skip: bool,
@@ -35,6 +37,8 @@ fn parse_args() -> Result<Options, String> {
         profile: std::env::var("GAIUS_FEATURES_PROFILE").unwrap_or_else(|_| "26.3".to_string()),
         gfir: String::new(),
         mode: Mode::Strict,
+        check_heightmaps: false,
+        check_diff: false,
         trace: None,
         full: Vec::new(),
         print_skip: false,
@@ -56,6 +60,8 @@ fn parse_args() -> Result<Options, String> {
                     other => return Err(format!("unknown mode {other}")),
                 }
             }
+            "--check-heightmaps" => o.check_heightmaps = true,
+            "--check-diff" => o.check_diff = true,
             "--trace" => o.trace = Some(value("--trace")?),
             "--full" => {
                 for part in value("--full")?.split(';').filter(|p| !p.is_empty()) {
@@ -76,6 +82,9 @@ fn parse_args() -> Result<Options, String> {
     }
     if o.gfir.is_empty() {
         return Err("--gfir <image> is required".into());
+    }
+    if (o.check_heightmaps || o.check_diff) && (o.mode != Mode::Strict || o.bench.is_some() || o.coverage.is_some() || o.print_skip) {
+        return Err("--check-heightmaps/--check-diff requires streaming strict mode".into());
     }
     Ok(o)
 }
@@ -293,9 +302,16 @@ fn run() -> Result<(), String> {
                     f.write_all(text.as_bytes()).map_err(|e| format!("trace: {e}"))?;
                     f.flush().map_err(|e| format!("trace: {e}"))?;
                 }
+                let diff = if o.check_diff {
+                    kernel.wrap_checked_diff(outcome.diff)
+                } else if o.check_heightmaps {
+                    kernel.wrap_checked_heightmaps(outcome.diff)
+                } else {
+                    outcome.diff
+                };
                 stdout
-                    .write_all(&(outcome.diff.len() as u32).to_le_bytes())
-                    .and_then(|()| stdout.write_all(&outcome.diff))
+                    .write_all(&(diff.len() as u32).to_le_bytes())
+                    .and_then(|()| stdout.write_all(&diff))
                     .and_then(|()| stdout.flush())
                     .map_err(|e| format!("write: {e}"))?;
             }

@@ -78,6 +78,10 @@
 //!               u8 0, i32 tint_argb, then f32 u0, u1, v0, v1 of the still, flowing and overlay
 //!               sprites (TextureAtlasSprite.getU0/getU1/getV0/getV1)
 //! air_ids       air_id_count x u32 state ids with flags::AIR (lets the kernel skip air with SIMD)
+//! tags          optional, present when the reserved header word @60 is nonzero: state_count x u16
+//!               shader-pack block-id table indices (0 = none), padded to 8. Opt-in, written only when
+//!               a shader pack is active; vertices then carry the tag and the quad's face in the unused
+//!               high bits of the packed light (see mesher::tag_bits).
 //! ```
 
 use gaius_kernel_abi::{KernelError, Reader, Status};
@@ -198,6 +202,8 @@ pub struct StateInfo {
     pub seed_offset: [i8; 3],
     pub offset_type: u8,
     pub multipart: bool,
+    /// Opt-in shader-pack block-id table index (0 = none): the optional TAGS section, one u16 per state.
+    pub tag: u16,
 }
 
 impl StateInfo {
@@ -375,7 +381,7 @@ impl ModelTable {
         for c in counts.iter_mut() {
             *c = r.u32().map_err(t)?;
         }
-        let [state_count, group_count, entry_count, part_count, quad_ref_count, quad_count, geometry_count, uv_count, tint_count, mask_count, fluid_count, air_count, _] =
+        let [state_count, group_count, entry_count, part_count, quad_ref_count, quad_count, geometry_count, uv_count, tint_count, mask_count, fluid_count, air_count, tags_present] =
             counts;
         if state_count == 0 || state_count > MAX_STATES {
             return Err(bad("state count out of range"));
@@ -384,7 +390,7 @@ impl ModelTable {
             return Err(bad("too many air ids"));
         }
 
-        let states = section(&mut r, state_count, STATE_LEN, |r| {
+        let mut states = section(&mut r, state_count, STATE_LEN, |r| {
             let flags = r.u32()?;
             let block_id = r.u16()?;
             let fluid_model = r.u16()?;
@@ -430,6 +436,7 @@ impl ModelTable {
                 seed_offset,
                 offset_type: packed & 3,
                 multipart: packed & 0x80 != 0,
+                tag: 0,
             })
         })?;
         let groups = section(&mut r, group_count, GROUP_LEN, |r| {
@@ -543,6 +550,12 @@ impl ModelTable {
             })
         })?;
         let air_ids = section(&mut r, air_count, 4, |r| r.u32())?;
+        if tags_present != 0 {
+            let tags = section(&mut r, state_count, 2, |r| r.u16())?;
+            for (state, tag) in states.iter_mut().zip(tags) {
+                state.tag = tag;
+            }
+        }
 
         let table = ModelTable {
             semantics,
@@ -692,7 +705,7 @@ impl TableWriter {
             stored_masks,
             t.fluids.len(),
             t.air_ids.len(),
-            0,
+            t.states.iter().any(|s| s.tag != 0) as usize,
         ] {
             o.extend_from_slice(&(c as u32).to_le_bytes());
         }
@@ -793,6 +806,12 @@ impl TableWriter {
             o.extend_from_slice(&a.to_le_bytes());
         }
         pad8(&mut o);
+        if t.states.iter().any(|s| s.tag != 0) {
+            for s in &t.states {
+                o.extend_from_slice(&s.tag.to_le_bytes());
+            }
+            pad8(&mut o);
+        }
         o
     }
 }

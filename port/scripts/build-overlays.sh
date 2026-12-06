@@ -1441,6 +1441,22 @@ client_override_sources=()
 while IFS= read -r source; do
   client_override_sources+=("$source")
 done < <(find "$client_override_staging" -type f -name '*.java' -print | sort)
+shader2_patch_properties=()
+if [[ "${GAIUS_SHADER2-1}" != 0 && "$version" == 26.3 && "$teavm_target" == wasmgc &&
+      "${GAIUS_TEAVM_ROLE:-client}" != singleplayer-worker ]]; then
+  client_override_sources+=("$root/port/overrides/client/src/shader2/java/dev/gaius/browser/Shader2Bits.java")
+  client_override_sources+=("$root/port/overrides/client/src/shader2/java/dev/gaius/browser/Shader2Pack.java")
+  while IFS= read -r source; do
+    client_override_sources+=("$source")
+  done < <(find "$root/port/tools/shader2/adapter/src/dev/gaius/shader2/glsl" -name '*.java' ! -name 'GenDemo.java' | sort)
+  shader2_patch_properties+=(-Dgaius.shader2=true)
+fi
+gmod_patch_properties=()
+if [[ "${GAIUS_GMOD_HUD:-0}" == 1 && "$version" == 26.3 && "$teavm_target" == wasmgc &&
+      "${GAIUS_TEAVM_ROLE:-client}" != singleplayer-worker ]]; then
+  client_override_sources+=("$root/port/overrides/client/src/gmod/java/dev/gaius/browser/BrowserGmodHud.java")
+  gmod_patch_properties+=(-Dgaius.gmodHud=true)
+fi
 echo "Compiling ${#client_override_sources[@]} Minecraft $version browser overrides"
 # Generate the same-package bridges during the overlay build, before compiling
 # their Java callers. Keep main-source bridges separate for Maven's output tree.
@@ -1501,7 +1517,7 @@ java -classpath "$tool_classes:$asm_jar:$asm_tree_jar" \
   "$client_output" \
   "$client_patch_classes"
 java -classpath "$tool_classes:$asm_jar:$asm_tree_jar" \
-  "${patch_registry_properties[@]}" \
+  "${patch_registry_properties[@]}" "${shader2_patch_properties[@]}" "${gmod_patch_properties[@]}" \
   dev.gaius.tools.MinecraftClientPatcher \
   "$client_output" \
   "$client_patch_classes" \
@@ -1591,6 +1607,16 @@ gpu_core_sources=()
 while IFS= read -r source; do
   gpu_core_sources+=("$source")
 done < <(target_merged_sources "$root/port/gpu/webgpu-core/src/main/java")
+if [[ "${GAIUS_SHADER2-1}" != 0 && "$version" == 26.3 && "$teavm_target" == wasmgc ]]; then
+  # Opt-in shader packs: swap in the override-aware WgslSources and add its JS glue.
+  shader2_root="$root/port/gpu/webgpu-core/src/shader-override/java"
+  filtered_sources=()
+  for source in "${gpu_core_sources[@]}"; do
+    [[ "$source" == */dev/gaius/gpu/webgpu/WgslSources.java ]] || filtered_sources+=("$source")
+  done
+  gpu_core_sources=("${filtered_sources[@]}")
+  while IFS= read -r source; do gpu_core_sources+=("$source"); done < <(find "$shader2_root" -type f -name '*.java' | sort)
+fi
 echo "Compiling ${#gpu_core_sources[@]} WebGPU core sources"
 javac_with_source_argfile "$overlay_work/gpu-core-sources.argfile" \
   --release 21 -proc:none \

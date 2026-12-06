@@ -686,6 +686,10 @@ public final class BrowserSingleplayerClient {
               }
               try {
                 const diagnosticUrl = new URL(location.href);
+                const generationOffload = diagnosticUrl.searchParams.get('gaiusGenOffload');
+                if (generationOffload === '1' || generationOffload === 'verify') {
+                  worker.postMessage({type: 'diagnostic-config', gaiusGenOffload: generationOffload});
+                }
                 if (diagnosticUrl.searchParams.get('diag') === '1' ||
                     diagnosticUrl.searchParams.get('gaiusDebug') === '1') {
                   worker.postMessage({type: 'diagnostic-config', gaiusDebug: true});
@@ -716,6 +720,11 @@ public final class BrowserSingleplayerClient {
                       gaiusServerTickTelemetry: true,
                     });
                   }
+                }
+                const frontierRaw = diagnosticUrl.searchParams.get('gaiusFrontier');
+                const frontierSlots = frontierRaw === null || frontierRaw === '' ? NaN : Number(frontierRaw);
+                if (Number.isInteger(frontierSlots) && (frontierSlots === 0 || (frontierSlots >= 5 && frontierSlots <= 32))) {
+                  worker.postMessage({type: 'diagnostic-config', gaiusFrontier: frontierSlots});
                 }
               } catch (ignored) {}
               worker.__gaiusLaunchGeneration = launchGeneration;

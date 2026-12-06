@@ -46,13 +46,16 @@ const MAX_STRUCTURE_STARTS: usize = STRUCTURE_REFERENCE_DIAMETER * STRUCTURE_REF
 const MAX_STRUCTURE_PIECES: usize = 16_384;
 const FLAG_GENERATE_STRUCTURES: u8 = 1;
 const FLAG_LIGHT_REPLAY: u8 = 2;
+const FLAG_LIGHT_REPLAY_FEATURES: u8 = 4;
 pub(super) const NO_DENSE: u32 = u32::MAX;
 /// The first persisted status whose `heightmapsAfter` is the final set (`terrain`).
 const FIRST_FINAL_STATUS: u8 = 4;
 /// Number of chunk statuses of 26.3 (`empty` .. `full`).
 const STATUS_COUNT: u8 = 10;
+/// `FEATURES`: a neighbour at this status may advance to `INITIALIZE_LIGHT` (radius 0) while center is in-flight.
+pub(super) const STATUS_FEATURES: u8 = 5;
 /// `INITIALIZE_LIGHT`: a chunk at or after it would run the light engine on writes (the handoff declines those).
-const STATUS_INITIALIZE_LIGHT: u8 = 6;
+pub(super) const STATUS_INITIALIZE_LIGHT: u8 = 6;
 
 pub trait WorldView {
     fn min_y(&self) -> i32;
@@ -231,6 +234,8 @@ pub struct SnapshotWorld {
     /// Persisted chunk status index per chunk (z-major).
     status: [u8; 9],
     light_replay: bool,
+    light_replay_init_flag: bool,
+    light_replay_mask: u16,
     suffix_from: usize,
     /// `((qy * 12 + qz) * 12 + qx)` over the 12 x 12 quart window.
     biomes: Vec<u16>,
@@ -476,6 +481,8 @@ impl SnapshotWorld {
             tables: Arc::clone(&env.tables),
             status: [FIRST_FINAL_STATUS + 1; 9],
             light_replay: false,
+            light_replay_init_flag: false,
+            light_replay_mask: 0,
             suffix_from: KERNEL_FROM_STEP,
             biomes: vec![biome; (144 * (height / 4)) as usize],
             core: RefCell::new(Core::default()),
@@ -568,6 +575,14 @@ impl SnapshotWorld {
 
     pub(super) fn core(&self) -> Ref<'_, Core> {
         self.core.borrow()
+    }
+
+    pub(super) fn air(&self) -> StateId {
+        self.air
+    }
+
+    pub(super) fn is_air(&self, id: StateId) -> bool {
+        self.tables.is_air(id)
     }
 
     /// The distinct global biome ids stored in the nine chunks' quart containers, ascending.
@@ -879,7 +894,7 @@ impl SnapshotWorld {
         let clock = core.clock;
         Self::touch_section(&mut core, sec);
         let old = Self::store_voxel(&mut core, &self.tables, sec, local, state);
-        if self.light_replay && self.status[chunk] == STATUS_INITIALIZE_LIGHT {
+        if (self.light_replay_mask & (1u16 << chunk)) != 0 {
             core.light_writes.push((pos, state, false));
         }
         if let Some(t) = &mut core.wtrace {
@@ -910,7 +925,7 @@ impl SnapshotWorld {
         let (sec, local) = self.locate(chunk, lx, pos.y, lz);
         let mut core = self.core.borrow_mut();
         let core = &mut *core;
-        if self.light_replay && self.status[chunk] == STATUS_INITIALIZE_LIGHT {
+        if (self.light_replay_mask & (1u16 << chunk)) != 0 {
             core.light_writes.push((pos, state, true));
         }
         let clock = core.clock;
@@ -1221,7 +1236,8 @@ impl SnapshotWorld {
         r.long()?; // sub-tick count
         let sea_level = r.int()?;
         let flags = r.byte()?;
-        let light_replay = flags & FLAG_LIGHT_REPLAY != 0;
+        let light_replay_init = flags & FLAG_LIGHT_REPLAY != 0;
+        let light_replay_features = flags & FLAG_LIGHT_REPLAY_FEATURES != 0;
         let min_y = min_section.checked_mul(16).ok_or_else(|| snap("min y"))?;
         let height = sections as i32 * 16;
         min_y.checked_add(height).ok_or_else(|| snap("y range"))?;
@@ -1425,7 +1441,17 @@ impl SnapshotWorld {
         self.status = status;
         self.suffix_from = suffix_from;
         core.region_random = region_random;
-        self.light_replay = light_replay && status.contains(&STATUS_INITIALIZE_LIGHT);
+        let mut mask: u16 = 0;
+        for (k, &s) in status.iter().enumerate() {
+            if (light_replay_init && s == STATUS_INITIALIZE_LIGHT)
+                || (light_replay_features && k != 4 && s == STATUS_FEATURES)
+            {
+                mask |= 1u16 << k;
+            }
+        }
+        self.light_replay_init_flag = light_replay_init;
+        self.light_replay_mask = mask;
+        self.light_replay = mask != 0;
         core.light_writes.clear();
         core.brightness_reads.clear();
         Ok(())
@@ -1435,8 +1461,12 @@ impl SnapshotWorld {
         self.light_replay
     }
 
+    pub(super) fn is_light_replay_chunk(&self, chunk: usize) -> bool {
+        chunk < 9 && (self.light_replay_mask & (1u16 << chunk)) != 0
+    }
+
     pub(super) fn light_replay_supported(&self) -> bool {
-        self.light_replay && self.status.iter().all(|&s| s <= STATUS_INITIALIZE_LIGHT)
+        self.light_replay_init_flag && self.status.iter().all(|&s| s <= STATUS_INITIALIZE_LIGHT)
     }
 
     pub(super) fn record_brightness_read(&self, pos: BlockPos, block_light: bool) {

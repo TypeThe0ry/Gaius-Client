@@ -93,6 +93,22 @@ impl<'e> Kernel<'e> {
         self.world.take()
     }
 
+    /// Applies the same strict heightmap envelope as the browser worker.
+    pub fn wrap_checked_heightmaps(&self, diff: Vec<u8>) -> Vec<u8> {
+        match self.world.as_ref() {
+            Some(world) => super::diff::wrap_checked_heightmaps(diff, world),
+            None => diff,
+        }
+    }
+
+    /// Applies the strict HGV2 envelope (heightmaps + FLR1 light-replay verification).
+    pub fn wrap_checked_diff(&self, diff: Vec<u8>) -> Vec<u8> {
+        match self.world.as_ref() {
+            Some(world) => super::diff::wrap_checked_diff(diff, world),
+            None => diff,
+        }
+    }
+
     /// The placed programs of the image whose feature type this kernel does not implement, by registry name (the
     /// oracle's skip list: the Java side leaves exactly these features out).
     pub fn unimplemented_names(env: &ExecEnv) -> Vec<String> {

@@ -3890,6 +3890,31 @@ def patch_index(
             raise RuntimeError("Fabric panel contains a closing script tag")
         text = replace_required(text, "</body>", fabric_marker + "\n" + script + "\n  </script>\n</body>",
                                 "Fabric panel")
+    gmod_marker = '  <script data-gaius-gmod="v1">'
+    if gmod_marker in text:
+        text = re.sub(re.escape(gmod_marker) + r".*?</script>\n", "", text, count=1, flags=re.S)
+    if (minecraft_version == "26.3" and classes_js.suffix == ".wasm"
+            and os.environ.get("GAIUS_GMOD_HUD") == "1"):
+        runtime = Path(__file__).resolve().parents[1] / "web" / "runtime" / "gmod"
+        script = "\n".join((runtime / name).read_text(encoding="utf-8")
+                           for name in ("gmod.js", "gmod-ui.js"))
+        if "</script" in script.lower():
+            raise RuntimeError(".gmod runtime contains a closing script tag")
+        text = replace_required(text, "</body>", gmod_marker + "\n" + script + "\n  </script>\n</body>",
+                                ".gmod HUD runtime")
+    modrinth_marker = '  <script data-gaius-modrinth="v1">'
+    if modrinth_marker in text:
+        text = re.sub(re.escape(modrinth_marker) + r".*?</script>\n", "", text, count=1, flags=re.S)
+    shader2_site = minecraft_version == "26.3" and classes_js.suffix == ".wasm" and os.environ.get("GAIUS_SHADER2") != "0"
+    if os.environ.get("GAIUS_MODRINTH", "1" if shader2_site else "0") == "1":
+        # Available by default with shader packs. The runtime is inert until the URL or localStorage enables it.
+        runtime = Path(__file__).resolve().parents[1] / "web" / "runtime" / "modrinth"
+        script = "\n".join((runtime / name).read_text(encoding="utf-8")
+                           for name in ("core.js", "ui.js", "boot.js"))
+        if "</script" in script.lower():
+            raise RuntimeError("Modrinth runtime contains a closing script tag")
+        text = replace_required(text, "</body>", modrinth_marker + "\n" + script + "\n  </script>\n</body>",
+                                "Modrinth runtime")
     text = patch_release_version(text)
     text = patch_shader_toolchain_loader(text, classes_js, index, minecraft_version)
     from launcher_icons import embedded_links, replace_links

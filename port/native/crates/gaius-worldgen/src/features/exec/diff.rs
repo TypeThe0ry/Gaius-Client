@@ -719,6 +719,179 @@ pub struct DiffSummary {
 
 /// Structural validation of a frame end to end (nothing is installed from an invalid frame).
 pub fn validate_diff(bytes: &[u8]) -> Res<DiffSummary> {
+    validate_diff_inner(bytes, None)
+}
+
+pub const HGV2_FLAG_HEIGHTMAPS_CHECKED: u32 = 1 << 0;
+pub const HGV2_FLAG_LIGHT_REPLAY_CHECKED: u32 = 1 << 1;
+
+/// Adds the worker heightmap validation envelope, or preserves the diff for Java validation.
+pub fn wrap_checked_heightmaps(diff: Vec<u8>, world: &impl WorldView) -> Vec<u8> {
+    let minimum = world.min_y();
+    let height = world.height();
+    if minimum.checked_add(height).is_none() || validate_diff_heightmaps(&diff, height as u32).is_err() {
+        return diff;
+    }
+    let mut checked = Vec::with_capacity(diff.len() + 12);
+    checked.extend_from_slice(b"HGV1");
+    checked.extend_from_slice(&minimum.to_le_bytes());
+    checked.extend_from_slice(&height.to_le_bytes());
+    checked.extend_from_slice(&diff);
+    checked
+}
+
+/// Verifies that replaying FLR1 writes onto the original sections of every INITIALIZE_LIGHT chunk
+/// reproduces the final sections bit-for-bit, and that no INITIALIZE_LIGHT chunk has an op==1
+/// block-entity operation (which reads staged block state in Java).
+pub fn verify_light_replay(world: &SnapshotWorld) -> bool {
+    if !world.light_replay() {
+        return true;
+    }
+    let core = world.core();
+    let nsec = world.sections();
+    let (cx, cz) = world.chunk();
+    let min_y = world.min_y();
+    let Some(max_y) = min_y.checked_add(world.height()) else {
+        return false;
+    };
+    let air = world.air();
+
+    let mut is_replay_chunk = [false; 9];
+    for (chunk, flag) in is_replay_chunk.iter_mut().enumerate() {
+        if world.is_light_replay_chunk(chunk) {
+            *flag = true;
+            if core.be_ops[chunk].iter().any(|op| matches!(op, BeOp::Beehive { .. })) {
+                return false;
+            }
+        }
+    }
+
+    let mut replay: Vec<Option<(Vec<u16>, u16)>> = vec![None; 9 * nsec];
+    for &(pos, state, region_write) in &core.light_writes {
+        let dx = (pos.x >> 4) - cx;
+        let dz = (pos.z >> 4) - cz;
+        if !(-1..=1).contains(&dx) || !(-1..=1).contains(&dz) || pos.y < min_y || pos.y >= max_y {
+            return false;
+        }
+        let chunk = ((dz + 1) * 3 + (dx + 1)) as usize;
+        if !is_replay_chunk[chunk] {
+            return false;
+        }
+        let si = ((pos.y - min_y) >> 4) as usize;
+        if si >= nsec {
+            return false;
+        }
+        let sec_idx = chunk * nsec + si;
+        let entry = replay[sec_idx].get_or_insert_with(|| {
+            let s = &core.secs[sec_idx];
+            let (od, ou) = if s.dirty { (s.orig_dense, s.orig_uniform) } else { (s.dense, s.uniform) };
+            let voxels = match dense(&core, od) {
+                Some(d) => d.to_vec(),
+                None => vec![ou; SECTION],
+            };
+            let non_empty = voxels.iter().filter(|&&id| !world.is_air(id)).count() as u16;
+            (voxels, non_empty)
+        });
+        if region_write && entry.1 == 0 && state == air {
+            continue;
+        }
+        let vi = (((pos.y & 15) as usize) << 8) | (((pos.z & 15) as usize) << 4) | ((pos.x & 15) as usize);
+        let old = entry.0[vi];
+        let was_non_empty = !world.is_air(old);
+        let is_non_empty = !world.is_air(state);
+        if was_non_empty && !is_non_empty {
+            entry.1 = entry.1.saturating_sub(1);
+        } else if !was_non_empty && is_non_empty {
+            entry.1 = entry.1.saturating_add(1);
+        }
+        entry.0[vi] = state;
+    }
+
+    for (chunk, &replay_chunk) in is_replay_chunk.iter().enumerate() {
+        if !replay_chunk {
+            continue;
+        }
+        for si in 0..nsec {
+            let sec_idx = chunk * nsec + si;
+            let s = &core.secs[sec_idx];
+            let final_dense = dense(&core, s.dense);
+            match &replay[sec_idx] {
+                Some((rep, _)) => match final_dense {
+                    Some(fin) => {
+                        if rep.as_slice() != fin {
+                            return false;
+                        }
+                    }
+                    None => {
+                        if rep.iter().any(|&v| v != s.uniform) {
+                            return false;
+                        }
+                    }
+                },
+                None => {
+                    if !s.dirty {
+                        continue;
+                    }
+                    let orig_dense = dense(&core, s.orig_dense);
+                    match (orig_dense, final_dense) {
+                        (Some(o), Some(f)) => {
+                            if o != f {
+                                return false;
+                            }
+                        }
+                        (Some(o), None) => {
+                            if o.iter().any(|&v| v != s.uniform) {
+                                return false;
+                            }
+                        }
+                        (None, Some(f)) => {
+                            if f.iter().any(|&v| v != s.orig_uniform) {
+                                return false;
+                            }
+                        }
+                        (None, None) => {
+                            if s.orig_uniform != s.uniform {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Adds the HGV2 worker validation envelope (heightmaps + optional FLR1 light-replay certification),
+/// or preserves the raw diff for Java validation on failure.
+pub fn wrap_checked_diff(diff: Vec<u8>, world: &SnapshotWorld) -> Vec<u8> {
+    let minimum = world.min_y();
+    let height = world.height();
+    if minimum.checked_add(height).is_none() || validate_diff_heightmaps(&diff, height as u32).is_err() {
+        return diff;
+    }
+    let mut flags = HGV2_FLAG_HEIGHTMAPS_CHECKED;
+    if verify_light_replay(world) {
+        flags |= HGV2_FLAG_LIGHT_REPLAY_CHECKED;
+    }
+    let mut checked = Vec::with_capacity(diff.len() + 16);
+    checked.extend_from_slice(b"HGV2");
+    checked.extend_from_slice(&minimum.to_le_bytes());
+    checked.extend_from_slice(&height.to_le_bytes());
+    checked.extend_from_slice(&flags.to_le_bytes());
+    checked.extend_from_slice(&diff);
+    checked
+}
+
+/// Checks the same 256 packed column offsets consumed by Minecraft's heightmaps.
+pub fn validate_diff_heightmaps(bytes: &[u8], height: u32) -> Res<DiffSummary> {
+    if !(1..=1024).contains(&height) {
+        return Err(ExecError::Snapshot("FDF1: unsupported height".into()));
+    }
+    validate_diff_inner(bytes, Some(height))
+}
+
+fn validate_diff_inner(bytes: &[u8], height: Option<u32>) -> Res<DiffSummary> {
     let bytes = diff_body(bytes)?;
     struct R<'a> {
         b: &'a [u8],
@@ -798,7 +971,10 @@ pub fn validate_diff(bytes: &[u8]) -> Res<DiffSummary> {
         for t in 0..8 {
             if mask & (1 << t) != 0 {
                 let count = r.vi()?;
-                r.take(count.checked_mul(8).ok_or_else(|| bad("length"))?)?;
+                let words = r.take(count.checked_mul(8).ok_or_else(|| bad("length"))?)?;
+                if let Some(height) = height {
+                    validate_heightmap_words(words, height)?;
+                }
                 s.heightmaps += 1;
             }
         }
@@ -839,4 +1015,59 @@ pub fn validate_diff(bytes: &[u8]) -> Res<DiffSummary> {
         return Err(bad("trailing bytes"));
     }
     Ok(s)
+}
+
+fn validate_heightmap_words(words: &[u8], height: u32) -> Res<()> {
+    let bits = (u32::BITS - height.leading_zeros()) as usize;
+    let per_word = 64 / bits;
+    let mask = (1u64 << bits) - 1;
+    if words.len() != 256usize.div_ceil(per_word) * 8 {
+        return Err(ExecError::Snapshot("FDF1: heightmap length".into()));
+    }
+    let mut remaining = 256;
+    for bytes in words.chunks_exact(8) {
+        let mut word = u64::from_le_bytes(bytes.try_into().unwrap());
+        let columns = remaining.min(per_word);
+        for _ in 0..columns {
+            if (word & mask) > u64::from(height) {
+                return Err(ExecError::Snapshot("FDF1: heightmap value".into()));
+            }
+            word >>= bits;
+        }
+        remaining -= columns;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod heightmap_worker_tests {
+    use super::validate_heightmap_words;
+
+    #[test]
+    fn packed_columns_match_scalar_oracle_and_ignore_padding() {
+        let mut random = 0x5afbe713u32;
+        for height in [1u32, 16, 128, 255, 256, 384, 512, 1024] {
+            let bits = (u32::BITS - height.leading_zeros()) as usize;
+            let per_word = 64 / bits;
+            let mask = (1u64 << bits) - 1;
+            for trial in 0..256 {
+                let mut words = vec![u64::MAX; 256usize.div_ceil(per_word)];
+                let mut expected = true;
+                for col in 0..256 {
+                    random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let mut value = u64::from(random % (height + 1));
+                    if col == trial && trial % 2 == 0 && u64::from(height) < mask {
+                        value = u64::from(height + 1);
+                    }
+                    expected &= value <= u64::from(height);
+                    let shift = (col % per_word) * bits;
+                    let word = &mut words[col / per_word];
+                    *word = (*word & !(mask << shift)) | value << shift;
+                }
+                let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                assert_eq!(validate_heightmap_words(&bytes, height).is_ok(), expected);
+                assert!(validate_heightmap_words(&bytes[..bytes.len() - 8], height).is_err());
+            }
+        }
+    }
 }
