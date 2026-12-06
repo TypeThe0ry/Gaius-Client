@@ -51,6 +51,8 @@ public final class Minecraft262BrowserPatcher {
         PatchRegistry.run("Minecraft262BrowserPatcher.patchChunkMapMovementCooperation", "REQUIRED js wasmgc >=26.2", () -> ModernServerWorkerPatches.patchChunkMapMovementCooperation(jar, root));
         PatchRegistry.run("Minecraft262BrowserPatcher.patchChunkTrackingViewDifferenceCooperation", "REQUIRED js wasmgc >=26.2", () -> ModernServerWorkerPatches.patchChunkTrackingViewDifferenceCooperation(jar, root));
         PatchRegistry.run("Minecraft262BrowserPatcher.patchServerChunkBroadcastCooperation", "REQUIRED js wasmgc >=26.2", () -> ModernServerWorkerPatches.patchServerChunkBroadcastCooperation(jar, root));
+        PatchRegistry.run("Minecraft262BrowserPatcher.patchPalettedContainerThreadingDetector", "PERF js wasmgc >=26.2",
+                () -> ModernStoragePatches.patchPalettedContainerThreadingDetector(jar, root));
         PatchRegistry.run("Minecraft262BrowserPatcher.patchRegionFileStorageCache", "PERF js wasmgc >=26.2", () -> ModernStoragePatches.patchRegionFileStorageCache(jar, root));
         PatchRegistry.run("Minecraft262BrowserPatcher.patchGlBufferMappedViewRanges", "REQUIRED js wasmgc >=26.2", () -> ModernRenderPatches.patchGlBufferMappedViewRanges(jar, root));
         PatchRegistry.run("Minecraft262BrowserPatcher.patchLiveFrameTargeting", "REQUIRED js wasmgc >=26.2", () -> ModernRenderPatches.patchLiveFrameTargeting(jar, root));

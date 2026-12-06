@@ -398,6 +398,44 @@ if [[ "$role" == client ]]; then
     rm -f "$dist/gaius-unihex.bin.gz"
   fi
   phase_end resources
+  # Optional Fabric mods (GAIUS_FABRIC_MODS=<dir of jars>): weave them into the Gaius-patched client jar before
+  # TeaVM sees it.  The unwoven jar is kept next to it, so a build without the variable (or with --safe-mode,
+  # GAIUS_FABRIC_SAFE_MODE=1) always starts from the original and a rebuild never weaves twice.
+  fabric_pre="$client_overlay.pre-fabric"
+  if [[ "$skip_overlays" != true ]]; then
+    rm -f "$fabric_pre"
+  fi
+  if [[ -f "$fabric_pre" ]]; then
+    cp -f "$fabric_pre" "$client_overlay"
+  fi
+  rm -rf "$dist/fabric"
+  unset GAIUS_FABRIC_PANEL GAIUS_FABRIC_RECEIPT
+  if [[ -n "${GAIUS_FABRIC_MODS:-}" ]]; then
+    phase_begin fabric
+    [[ -f "$fabric_pre" ]] || cp -f "$client_overlay" "$fabric_pre"
+    fabric_tool="$build_root/fabric-tool"
+    rm -rf "$fabric_tool" && mkdir -p "$fabric_tool" "$dist/fabric"
+    javac -d "$(native_path "$fabric_tool")" -cp "$asm_classpath" \
+      $(find "$root/patcher/fabric/shim" "$root/patcher/fabric/src" -name '*.java') \
+      || { echo "gaius-fabric could not be compiled" >&2; exit 1; }
+    fabric_args=(weave --client-jar "$(native_path "$fabric_pre")" --profile "$version"
+      --mods "$(native_path "$GAIUS_FABRIC_MODS")" --out "$(native_path "$dist/fabric")"
+      --out-jar "$(native_path "$build_root/client-fabric.jar")"
+      --classpath "$(native_path "$work/libraries")" --api-src "$(native_path "$root/patcher/fabric/api")")
+    [[ -n "${GAIUS_FABRIC_LOCK:-}" ]] && fabric_args+=(--lock-in "$(native_path "$GAIUS_FABRIC_LOCK")")
+    [[ "${GAIUS_FABRIC_SAFE_MODE:-}" == 1 ]] && fabric_args+=(--safe-mode)
+    if java -cp "$(native_path "$fabric_tool"):$asm_classpath" dev.gaius.fabric.Cli "${fabric_args[@]}" \
+        | tee "$dist/fabric/preflight.txt"; then
+      cp -f "$build_root/client-fabric.jar" "$client_overlay"
+      export GAIUS_FABRIC_PANEL="$root/patcher/fabric/panel/fabric-panel.js"
+      export GAIUS_FABRIC_RECEIPT="$dist/fabric/receipt.json"
+    else
+      echo "Fabric preflight refused the mod set; the build stops before TeaVM (see $dist/fabric/receipt.json)." >&2
+      echo "Build without GAIUS_FABRIC_MODS to get the original client." >&2
+      exit 1
+    fi
+    phase_end fabric
+  fi
   role_root="$build_root"
   target_file="classes.wasm"
   resource_directory="$build_root/generated-resources"

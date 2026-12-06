@@ -3,10 +3,12 @@ package dev.gaius.tools.patches.storage;
 import static dev.gaius.tools.patches.support.ModernPatchSupport.JDK_COMPAT;
 import static dev.gaius.tools.patches.support.ModernPatchSupport.find;
 import static dev.gaius.tools.patches.support.ModernPatchSupport.nextOpcode;
+import static dev.gaius.tools.patches.support.ModernPatchSupport.previousOpcode;
 import static dev.gaius.tools.patches.support.ModernPatchSupport.read;
 import static dev.gaius.tools.patches.support.ModernPatchSupport.replace;
 import static dev.gaius.tools.patches.support.ModernPatchSupport.replaceBoolean;
 import static dev.gaius.tools.patches.support.ModernPatchSupport.replaceCall;
+import static dev.gaius.tools.patches.support.ModernPatchSupport.replaceVoid;
 import static dev.gaius.tools.patches.support.ModernPatchSupport.requireOne;
 import static dev.gaius.tools.patches.support.ModernPatchSupport.write;
 
@@ -21,6 +23,7 @@ import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.IntInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
+import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TypeInsnNode;
@@ -40,6 +43,84 @@ public final class ModernStoragePatches {
     }
 
     private static final int BROWSER_REGION_FILE_CACHE_SIZE = 16;
+
+    // A browser worker owns its world and these methods cannot suspend. Keep the
+    // public acquire/release call sites, but drop their per-container debug guard.
+    public static void patchPalettedContainerThreadingDetector(String jar, Path root)
+            throws IOException {
+        String owner = "net/minecraft/world/level/chunk/PalettedContainer";
+        String detector = "net/minecraft/util/ThreadingDetector";
+        String descriptor = "L" + detector + ";";
+        ClassNode node = read(jar, owner + ".class");
+        requireOne("PalettedContainer detector field", (int) node.fields.stream()
+                .filter(field -> field.name.equals("threadingDetector")
+                        && field.desc.equals(descriptor)
+                        && field.access == (Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL))
+                .count());
+
+        MethodNode acquire = find(node, "acquire", "()V");
+        MethodNode release = find(node, "release", "()V");
+        for (MethodNode method : new MethodNode[] {acquire, release}) {
+            AbstractInsnNode receiver = nextOpcodeFromStart(method);
+            AbstractInsnNode load = nextOpcode(receiver);
+            AbstractInsnNode invoke = nextOpcode(load);
+            AbstractInsnNode end = nextOpcode(invoke);
+            String expected = method == acquire ? "checkAndLock" : "checkAndUnlock";
+            if (!isThis(receiver) || !(load instanceof FieldInsnNode field)
+                    || field.getOpcode() != Opcodes.GETFIELD || !field.owner.equals(owner)
+                    || !field.name.equals("threadingDetector") || !field.desc.equals(descriptor)
+                    || !(invoke instanceof MethodInsnNode call) || call.getOpcode() != Opcodes.INVOKEVIRTUAL
+                    || !call.owner.equals(detector) || !call.name.equals(expected) || !call.desc.equals("()V")
+                    || end == null || end.getOpcode() != Opcodes.RETURN || nextOpcode(end) != null) {
+                throw new IllegalStateException("PalettedContainer." + method.name + " guard shape changed");
+            }
+            replaceVoid(method);
+        }
+
+        int removed = 0;
+        for (MethodNode method : node.methods) {
+            for (AbstractInsnNode instruction : method.instructions.toArray()) {
+                if (!(instruction instanceof FieldInsnNode field) || !field.owner.equals(owner)
+                        || !field.name.equals("threadingDetector") || !field.desc.equals(descriptor)) {
+                    continue;
+                }
+                AbstractInsnNode invoke = previousOpcode(field);
+                AbstractInsnNode label = previousOpcode(invoke);
+                AbstractInsnNode dup = previousOpcode(label);
+                AbstractInsnNode allocate = previousOpcode(dup);
+                AbstractInsnNode receiver = previousOpcode(allocate);
+                if (!method.name.equals("<init>") || field.getOpcode() != Opcodes.PUTFIELD
+                        || !(invoke instanceof MethodInsnNode call) || call.getOpcode() != Opcodes.INVOKESPECIAL
+                        || !call.owner.equals(detector) || !call.name.equals("<init>")
+                        || !call.desc.equals("(Ljava/lang/String;)V")
+                        || !(label instanceof LdcInsnNode constant) || !"PalettedContainer".equals(constant.cst)
+                        || dup == null || dup.getOpcode() != Opcodes.DUP
+                        || !(allocate instanceof TypeInsnNode allocation) || allocation.getOpcode() != Opcodes.NEW
+                        || !allocation.desc.equals(detector) || !isThis(receiver)) {
+                    throw new IllegalStateException("Unexpected PalettedContainer detector access in "
+                            + method.name + method.desc);
+                }
+                for (AbstractInsnNode part : new AbstractInsnNode[] {receiver, allocate, dup, label, invoke, field}) {
+                    method.instructions.remove(part);
+                }
+                removed++;
+            }
+        }
+        if (removed != 3) {
+            throw new IllegalStateException("Expected three PalettedContainer detector initializers, got " + removed);
+        }
+        node.fields.removeIf(field -> field.name.equals("threadingDetector") && field.desc.equals(descriptor));
+        write(node, root.resolve(owner + ".class"));
+    }
+
+    private static AbstractInsnNode nextOpcodeFromStart(MethodNode method) {
+        AbstractInsnNode first = method.instructions.getFirst();
+        return first != null && first.getOpcode() >= 0 ? first : nextOpcode(first);
+    }
+
+    private static boolean isThis(AbstractInsnNode instruction) {
+        return instruction instanceof VarInsnNode load && load.getOpcode() == Opcodes.ALOAD && load.var == 0;
+    }
 
     public static void patchRegionFileStorageCache(String jar, Path root)
             throws IOException {

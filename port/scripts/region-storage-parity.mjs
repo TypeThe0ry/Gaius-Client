@@ -19,6 +19,8 @@ const output = resolve(option("out") || (() => { throw new Error("--out is requi
 const version = JSON.parse(readFileSync(join(root, "port/config.json"))).teaVMVersion;
 const repository = process.env.MAVEN_REPOSITORY || join(homedir(), ".m2/repository");
 const javaHome = process.env.GAIUS_JAVA_HOME || process.env.JAVA_HOME;
+const compilerHeap = process.env.GAIUS_TEAVM_MAX_HEAP || "3g";
+assert.match(compilerHeap, /^[1-9]\d*[gGmM]$/, "invalid GAIUS_TEAVM_MAX_HEAP");
 const executable = name => javaHome ? join(javaHome.replace(/^\/([a-z])\//i, "$1:/"), "bin", name) : name;
 const jar = name => join(repository, "org/teavm", name, version, `${name}-${version}.jar`);
 const dependencies = [
@@ -79,10 +81,13 @@ try {
     for (const path of [classes, driver, clock]) mkdirSync(path, {recursive: true});
     const work = join(root, "port/work", profile.id);
     const vanilla = join(work, "client-named.jar");
-    const marker = `/port/work/${profile.id}/`;
-    const libraries = readFileSync(join(work, "classpath.txt"), "utf8").trim().split(":")
-      .filter(path => path.includes(marker)).map(path => join(work, path.split(marker)[1]))
-      .filter(path => path.endsWith(".jar") && path.includes(`${join(work, "libraries")}`));
+    // The cache may contain paths from a source worktree or from the shared work directory.
+    const marker = `/work/${profile.id}/libraries/`;
+    const libraries = readFileSync(join(work, "classpath.txt"), "utf8").trim().split(delimiter)
+      .map(path => path.replaceAll("\\", "/"))
+      .filter(path => path.includes(marker) && path.endsWith(".jar"))
+      .map(path => join(work, "libraries", path.slice(path.lastIndexOf(marker) + marker.length)));
+    assert(libraries.length > 0, `no cached libraries found for ${profile.id}`);
     const vanillaClasspath = [classes, vanilla, ...libraries].join(delimiter);
     command(executable("javac"), ["-J-Xmx3g", "--release", "21", "-proc:none", "-cp", vanillaClasspath,
       "-d", classes, join(root, "port/scripts/region-storage-parity/RegionStorageProbe.java"),
@@ -118,9 +123,9 @@ try {
       const properties = kind === "wasm" ? ["gaius.teavm.jspi=true", "gaius.teavm.syncClinits=false",
         "gaius.teavm.syncMonitors=false", "gaius.teavm.asyncBarrier=none"] : ["gaius.teavm.syncClinits=true",
         "gaius.teavm.syncMonitors=true", "gaius.teavm.asyncBarrier=object,throwable,map,collection,iterator,stringbuilder"];
-      command(executable("java"), ["-Xmx3g", "-cp", classpath, "dev.gaius.classlib.driver.ClasslibBuild", kind,
+      command(executable("java"), [`-Xmx${compilerHeap}`, "-cp", classpath, "dev.gaius.classlib.driver.ClasslibBuild", kind,
         target, "dev.gaius.storage.RegionStorageProbe", kind === "wasm" ? "SIMPLE" : "ADVANCED", "strict=false",
-        "gaius.teavm.role=client", "gaius.teavm.pinRuntimeNames=true", "gaius.teavm.telemetry=false", ...properties],
+        `gaius.teavm.role=${kind === "wasm" ? "singleplayer-worker" : "client"}`, "gaius.teavm.pinRuntimeNames=true", "gaius.teavm.telemetry=false", ...properties],
       join(target, "compile.log"));
       if (kind === "wasm") {
         command(executable("jar"), ["xf", core, "org/teavm/backend/wasm/wasm-gc-runtime.js"],

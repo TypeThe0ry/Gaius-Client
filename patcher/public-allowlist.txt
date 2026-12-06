@@ -283,3 +283,6 @@ port/scripts/fixtures/jsbody-minifier/pom.xml
 !port/tools/patchkit/acknowledgements.json
 !port/tools/patchkit/classification.tsv
 !port/tools/target-skips/*.txt
+
+# Fabric weaver tests embed synthetic vanilla-named classes and package declarations.
+!patcher/fabric/tests/**

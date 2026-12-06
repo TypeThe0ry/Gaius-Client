@@ -531,6 +531,13 @@ export function buildManifest({profile, target, clientSha1 = null, steps, record
       clientSha1,
       generator: "port/tools/patchkit/patchkit.mjs check (PatchRegistry run log)",
       steps,
+      ...(target === "wasmgc" ? {corePatches: [{
+        patcher: "TeaVMCoreBrowserPatcher",
+        class: "org.teavm.runtime.fs.memory.InMemoryVirtualFile",
+        methods: ["<init>(Ljava/lang/String;)V",
+          "createAccessor(ZZZ)Lorg/teavm/runtime/fs/VirtualFileAccessor;", "length()I"],
+        role: "singleplayer-worker",
+      }]} : {}),
       outcomes,
       kinds,
       patches: list,
@@ -638,6 +645,10 @@ export function diffManifests(previous, current, acknowledgements = []) {
         result.new.push({id, kind: entry.kind, outcome: entry.outcome, ...initializer});
       }
     }
+  }
+  if (JSON.stringify(previous.corePatches ?? []) !== JSON.stringify(current.corePatches ?? [])) {
+    result["target-changed"].push({id: "corePatches", kind: "PERF", metadataChanged: true,
+      change: "TeaVM core patch declarations changed"});
   }
   const changes = [...result["target-changed"], ...result.renamed, ...result.gone];
   const hardBlocking = Object.values(result).flat()

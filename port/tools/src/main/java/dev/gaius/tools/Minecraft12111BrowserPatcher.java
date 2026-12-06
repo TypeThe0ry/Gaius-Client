@@ -1,6 +1,7 @@
 package dev.gaius.tools;
 
 import dev.gaius.tools.patches.render.LegacyRenderPatches;
+import dev.gaius.tools.patches.storage.ModernStoragePatches;
 import dev.gaius.tools.patches.worldgen.LegacyWorldgenPatches;
 import java.io.IOException;
 import java.nio.file.Path;
@@ -30,6 +31,8 @@ public final class Minecraft12111BrowserPatcher {
         }
         PatchRegistry.configureProfile(profile);
         PatchRegistry.configureOutput(root);
+        PatchRegistry.run("Minecraft12111BrowserPatcher.patchPalettedContainerThreadingDetector", "PERF js wasmgc 1.21.11",
+                () -> ModernStoragePatches.patchPalettedContainerThreadingDetector(jar, root));
         PatchRegistry.run("Minecraft12111BrowserPatcher.patchChunkGenerationCooperation", "REQUIRED js 1.21.11", () -> LegacyWorldgenPatches.patchChunkGenerationCooperation(jar, root));
         // The blaze3d-direct-0 render seam (WebAssembly GC only; the JavaScript build keeps GlDevice).
         PatchRegistry.run("Minecraft12111BrowserPatcher.patchInitRendererDeviceFactory", "REQUIRED wasmgc 1.21.11", () -> LegacyRenderPatches.patchInitRendererDeviceFactory(jar, root));

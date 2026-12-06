@@ -4488,7 +4488,13 @@ public final class RenderPatches {
         // this flag.  In the browser client the camera usually translates while its
         // rotation remains unchanged, so the old captured-frustum path skips
         // applyFrustum and leaves the initial seven chunk columns in the draw list.
-        patchSectionOcclusionGraphBrowserLoadedChunkRebuild(node);
+        // 26.3's vanilla updateLoadedChunks only edits the loaded/empty sets: arriving chunks reach
+        // the graph through runPartialUpdate (sectionsWaitingForChunkLoads) and no full rebuild is
+        // scheduled. The 26.2 rebuild-on-change below turned every chunk batch into a full graph
+        // rebuild, which dominated RD32 flight (about 550 rebuilds a minute); keep it for 26.2 only.
+        if (!skipBacktrackingLookups) {
+            patchSectionOcclusionGraphBrowserLoadedChunkRebuild(node);
+        }
         if (skipBacktrackingLookups && BuildTarget.wasmGc()
                 && !"0".equals(System.getenv("GAIUS_OCCGRAPH_SLICE"))) {
             patchSectionOcclusionGraphSlicedFullUpdate(node);

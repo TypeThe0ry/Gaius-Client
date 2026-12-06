@@ -119,7 +119,11 @@ def check_build(report, role, module):
          f'{role}: POM is not true ADVANCED')
     if not client:
         need(record['outline']['input'] == opt['output']['sha256'], f'{role}: outlined module is not the optimized one')
-    expected = ((report / 'symbols/classes.wasm.sha256').read_text().strip() if client else record['outline']['output'])
+        need(record['symbols']['input'] == record['outline']['output'] and
+             (report / 'symbols/singleplayer-server.wasm.symbols.wasm').is_file(),
+             f'{role}: name section was not split from the outlined module')
+    expected = ((report / 'symbols/classes.wasm.sha256').read_text().strip() if client
+                else record['symbols']['output'])
     need(expected == digest(module), f'{role}: shipped module digest mismatch')
 
 
@@ -166,6 +170,15 @@ def build_role(shell, tag, env, base, repo, shader, jdk, profile=PROFILE):
         record = read(report / 'wasm-build.json')
         record['wasmOpt'] = {k: v for k, v in opt.items() if k != 'seconds'}
         record['outline'] = {'input': opt['output']['sha256'], 'output': digest(module)}
+        # The name section (21.5 MiB of the 51 MiB module) is debug data Chrome would keep resident
+        # with the module's wire bytes for the whole session: ship the module without it, as the
+        # client does, and keep the names in the symbol file for wasm-symbolize.mjs.
+        symbols = report / 'symbols'
+        symbols.mkdir(exist_ok=True)
+        run('node', ROOT / 'port/tools/wasm/wasm-symbols.mjs', 'split', module,
+            '--out', symbols / 'singleplayer-server.wasm.symbols.wasm', env=env)
+        record['symbols'] = {'input': record['outline']['output'], 'output': digest(module)}
+        (symbols / 'singleplayer-server.wasm.sha256').write_text(record['symbols']['output'] + '\n', encoding='utf-8')
         (report / 'wasm-build.json').write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
         run(*identity, 'write', *args, '--wasm-build', report / 'wasm-build.json', env=env)
     check_build(report, role, module)
