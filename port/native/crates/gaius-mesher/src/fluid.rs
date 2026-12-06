@@ -187,7 +187,27 @@ impl<'s> Mesher<'s, '_, '_> {
             v: p.4,
             light,
         };
-        let q = [mk(v[0]), mk(v[1]), mk(v[2]), mk(v[3])];
+        let mut q = [mk(v[0]), mk(v[1]), mk(v[2]), mk(v[3])];
+        if self.fluid_tag != 0 {
+            // Face from the quad's geometric normal (dominant axis; the sign decides down/up etc.).
+            let (a, b, c) = (v[0], v[1], v[2]);
+            let (ux, uy, uz) = (b.0 - a.0, b.1 - a.1, b.2 - a.2);
+            let (wx, wy, wz) = (c.0 - a.0, c.1 - a.1, c.2 - a.2);
+            let (nx, ny, nz) = (uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx);
+            let dir = if ny.abs() >= nx.abs() && ny.abs() >= nz.abs() {
+                if ny < 0.0 { 0 } else { 1 }
+            } else if nz.abs() >= nx.abs() {
+                if nz < 0.0 { 2 } else { 3 }
+            } else if nx < 0.0 {
+                4
+            } else {
+                5
+            };
+            let bits = crate::mesher::tag_bits(self.fluid_tag, dir);
+            for vert in q.iter_mut() {
+                vert.light |= bits;
+            }
+        }
         self.out.quad(layer, &q);
         if backface {
             let r = [q[0], q[3], q[2], q[1]];
@@ -197,6 +217,7 @@ impl<'s> Mesher<'s, '_, '_> {
 
     /// `FluidRenderer.tesselate` for the fluid of the block at region index `i`.
     pub fn fluid(&mut self, i: usize, x: i32, y: i32, z: i32, st: &'s StateInfo) {
+        self.fluid_tag = st.tag;
         let t = self.t;
         let group = st.fluid_group;
         let (below_i, above_i) = (step(i, DOWN), step(i, UP));

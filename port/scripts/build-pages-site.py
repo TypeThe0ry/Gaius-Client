@@ -571,6 +571,16 @@ def build(dist: Path, output: Path, archive: Path | None, split_sounds: bool,
         raise RuntimeError(f"{BOOT_SCRIPT} cannot load gzip-only modules (no {BOOT_INFLATE_MARKER})")
     gzip_only = boot_inflates(boot) if wasm_gzip_only is None else wasm_gzip_only
     site = Site(output.resolve(), dry_run)
+    if profile == "26.3" and wasm_dist is not None and os.environ.get("GAIUS_SHADER2") != "0":
+        shader2_builder = ROOT / "port/tools/shader2/pack/make-runtime-site.mjs"
+        shader2_script = subprocess.check_output(["node", str(shader2_builder), "--emit-js", "--ui"],
+                                                 encoding="utf-8")
+        compute_input = os.environ.get("GAIUS_SHADER2_COMPUTE_WASM")
+        if compute_input:
+            compute_url = site.add("gaius-shader2-compute.wasm", require(Path(compute_input)))
+            shader2_script = f"globalThis.__gaiusShader2ComputeWasm = {json.dumps('./' + compute_url)};\n" + shader2_script
+        index_html = re.sub(r"<script data-gaius-shader2>[\s\S]*?</script>", "", index_html)
+        index_html = index_html.replace("<head>", f"<head><script data-gaius-shader2>{shader2_script}</script>", 1)
     # Keep license terms at stable paths so offline copies and archived sites retain them.
     site.add("NOTICE", require(ROOT / "NOTICE"), hashed=False)
     site.add("LICENSE", require(ROOT / "LICENSE"), hashed=False)
@@ -684,6 +694,11 @@ def build(dist: Path, output: Path, archive: Path | None, split_sounds: bool,
         site.add("kernels/kernel-semantics.json", semantics)
     for name in QUALITY_MODULES:
         path = WEB / "runtime" / "quality" / name
+        # Shader packs (disabled by GAIUS_SHADER2=0): the quality runtime staged into the dist carries the pack hooks (stage-web-runtime.py).
+        quality_dist = wasm_dist.resolve() if wasm_dist is not None else dist
+        staged_quality = quality_dist / "runtime" / "quality" / name
+        if profile == "26.3" and os.environ.get("GAIUS_SHADER2") != "0" and staged_quality.is_file():
+            path = staged_quality
         if path.is_file():
             site.add(f"runtime/quality/{name}", path.read_bytes())
     add_webgpu(site, wasm_dist.resolve() if wasm_dist is not None else dist, wasm_dist is not None)

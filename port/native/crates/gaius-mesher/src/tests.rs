@@ -359,3 +359,32 @@ fn biome_grass_tint_changes_vertex_colors_without_changing_geometry() {
     let (_, bb) = layer(&rb, 1);
     assert_ne!(&ra[aa + 12..aa + 16], &rb[bb + 12..bb + 16]);
 }
+
+#[test]
+fn shader_pack_tags_ride_in_the_high_light_bits_and_default_output_is_unchanged() {
+    // Untagged table: vertex light is exactly the vanilla value.
+    let mut plain = kernel();
+    let mut job = SectionJobData::empty(7);
+    job.section = [0, 4, 0];
+    job.set(3, 4, 5, STONE);
+    let base = plain.mesh_section(&job.encode()).unwrap();
+    // The same table with stone tagged as block-id index 5.
+    let mut tagged_table = table();
+    tagged_table.states[STONE as usize].tag = 5;
+    let mut k = Kernel::new();
+    k.load_model_table(&TableWriter { table: tagged_table }.encode()).expect("tagged table loads");
+    let r = k.mesh_section(&job.encode()).unwrap();
+    let (quads, at) = layer(&r, 0);
+    assert_eq!(quads, 6);
+    let (_, base_at) = layer(&base, 0);
+    for q in 0..6usize {
+        // Quad order down, up, north, south, west, east: face + 1 = q + 1 in bits 8..10.
+        let light = u32_at(&r, at + q * 4 * 28 + 24);
+        let vanilla = u32_at(&base, base_at + q * 4 * 28 + 24);
+        assert_eq!(vanilla & 0xFF00_FF00, 0, "untagged light keeps its high bits clear");
+        assert_eq!(light & !0xFF00_FF00 & !0x0000_0700, vanilla, "only tag bits are added");
+        assert_eq!((light >> 8) & 7, q as u32 + 1);
+        assert_eq!((light >> 11) & 31, 5);
+        assert_eq!((light >> 24) & 255, 0);
+    }
+}

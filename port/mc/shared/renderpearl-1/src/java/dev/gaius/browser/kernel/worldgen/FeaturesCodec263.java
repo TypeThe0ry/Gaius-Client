@@ -239,15 +239,24 @@ public final class FeaturesCodec263 {
 
     static <T> PalettedContainer<T> readContainer(R r, Strategy<T> strategy) {
         int n = r.vi();
+        if (n <= 0 || n > 4096) {
+            throw new IllegalStateException("bad palette size " + n);
+        }
         IdMap<T> ids = strategy.globalMap();
         List<T> palette = new ArrayList<>(n);
         for (int i = 0; i < n; i++) {
             palette.add(ids.byIdOrThrow(r.vi()));
         }
         int bits = r.u8();
+        if (bits > 32) {
+            throw new IllegalStateException("bad container bits " + bits);
+        }
         Optional<LongStream> storage = Optional.empty();
         if (bits != 0) {
             int count = r.vi();
+            if (count <= 0 || count > 4096) {
+                throw new IllegalStateException("bad container storage size " + count);
+            }
             long[] raw = new long[count];
             for (int i = 0; i < count; i++) {
                 raw[i] = r.i64();
@@ -564,6 +573,7 @@ public final class FeaturesCodec263 {
     /** Flag: the world option "generate structures" (the kernel's StructureManager reports it). */
     public static final int FLAG_GENERATE_STRUCTURES = 1;
     static final int FLAG_LIGHT_REPLAY = 2;
+    static final int FLAG_LIGHT_REPLAY_FEATURES = 4;
 
     /**
      * Encodes the 3x3 around {@code center} out of the real region. {@code chunks} are the nine proto chunks of the
@@ -1215,9 +1225,22 @@ public final class FeaturesCodec263 {
     }
 
     static PreparedDiff prepareDiff(ServerLevel level, ChunkAccess[] chunks, byte[] diff, FeaturesLightReplay263.Result lighting) {
+        return prepareDiff(level, chunks, diff, lighting, false);
+    }
+
+    static PreparedDiff prepareDiff(ServerLevel level, ChunkAccess[] chunks, byte[] diff,
+            FeaturesLightReplay263.Result lighting, boolean workerCheckedHeightmaps) {
+        return prepareDiff(level, chunks, diff, 0, diff == null ? 0 : diff.length,
+                lighting, workerCheckedHeightmaps, false);
+    }
+
+    static PreparedDiff prepareDiff(ServerLevel level, ChunkAccess[] chunks, byte[] diff,
+            int diffStart, int diffEnd, FeaturesLightReplay263.Result lighting,
+            boolean workerCheckedHeightmaps, boolean workerCheckedLightReplay) {
         try {
             if (level == null) throw new IllegalArgumentException("missing FDF1 level");
-            return prepareDiffUnchecked(level, chunks, diff, level::updatePOIOnBlockStateChange, lighting);
+            return prepareDiffUnchecked(level, chunks, diff, diffStart, diffEnd,
+                    level::updatePOIOnBlockStateChange, lighting, workerCheckedHeightmaps, workerCheckedLightReplay);
         } catch (RuntimeException cause) {
             throw new DiffRejectedException(cause);
         }
@@ -1262,7 +1285,8 @@ public final class FeaturesCodec263 {
     static PreparedDiff prepareDiff(ServerLevel level, ChunkAccess[] chunks, byte[] diff, PoiSink poiSink) {
         try {
             if (level == null) throw new IllegalArgumentException("missing FDF1 level");
-            return prepareDiffUnchecked(level, chunks, diff, poiSink, null);
+            return prepareDiffUnchecked(level, chunks, diff, 0, diff == null ? 0 : diff.length,
+                    poiSink, null, false, false);
         } catch (RuntimeException cause) {
             throw new DiffRejectedException(cause);
         }
@@ -1274,8 +1298,9 @@ public final class FeaturesCodec263 {
             throw new IllegalArgumentException("missing private destination");
         }
         try {
-            return prepareDiffUnchecked(copy.level, copy.chunks, diff,
-                    (pos, oldState, newState) -> copy.region.poi.add(new Object[] {pos.immutable(), oldState, newState}), null);
+            return prepareDiffUnchecked(copy.level, copy.chunks, diff, 0, diff == null ? 0 : diff.length,
+                    (pos, oldState, newState) -> copy.region.poi.add(new Object[] {pos.immutable(), oldState, newState}),
+                    null, false, false);
         } catch (RuntimeException cause) {
             throw new DiffRejectedException(cause);
         }
@@ -1288,7 +1313,9 @@ public final class FeaturesCodec263 {
      * (needs the final block states), post-processing marks, scheduled ticks (the proto chunk list drops delay and
      * sub-tick order, so only type, position, priority and append order matter) and the ordered POI log.
      */
-    private static PreparedDiff prepareDiffUnchecked(ServerLevel level, ChunkAccess[] chunks, byte[] diff, PoiSink poiSink, FeaturesLightReplay263.Result lighting) {
+    private static PreparedDiff prepareDiffUnchecked(ServerLevel level, ChunkAccess[] chunks, byte[] diff,
+            int diffStart, int diffEnd, PoiSink poiSink, FeaturesLightReplay263.Result lighting,
+            boolean workerCheckedHeightmaps, boolean workerCheckedLightReplay) {
         if (level == null || chunks == null || chunks.length != 9 || diff == null || poiSink == null) {
             throw new IllegalArgumentException("invalid FDF1 install arguments");
         }
@@ -1299,16 +1326,28 @@ public final class FeaturesCodec263 {
         }
         int cx = chunks[4].getPos().x();
         int cz = chunks[4].getPos().z();
-        validateDiff(diff, cx, cz, chunks[4].getSections().length);
+        int sectionLimit = chunks[4].getSections().length;
+        if (sectionLimit <= 0 || sectionLimit > 64) {
+            throw new IllegalArgumentException("invalid section limit");
+        }
+        if (diffStart < 0 || diffEnd < diffStart || diffEnd > diff.length || diffEnd - diffStart < 25) {
+            throw new IllegalStateException("truncated FDF1 frame");
+        }
         PalettedContainerFactory factory = level.palettedContainerFactory();
         Strategy<BlockState> blocks = factory.blockStatesStrategy();
         IdMap<BlockState> ids = blocks.globalMap();
         ArrayList<CommitOperation> commit = new ArrayList<>();
         InstallStats prepared = new InstallStats();
-        R r = new R(diff);
-        r.skip(13);
+        R r = new R(diff, diffStart, diffEnd);
+        if (r.i32() != DIFF_MAGIC || r.u8() != VERSION) {
+            throw new IllegalStateException("bad FDF1 header");
+        }
+        if (r.i32() != cx || r.i32() != cz) {
+            throw new IllegalStateException("FDF1 for another chunk");
+        }
         prepared.rngDraws = r.i64();
         Heightmap.Types[] types = Heightmap.Types.values();
+        TickPriority[] priorities = TickPriority.values();
         for (int k = 0; k < 9; k++) {
             ProtoChunk chunk = (ProtoChunk) chunks[k];
             if ((long) chunk.getPos().x() != (long) cx + k % 3 - 1
@@ -1317,86 +1356,125 @@ public final class FeaturesCodec263 {
             }
             LevelChunkSection[] sections = chunk.getSections();
             boolean replays = lighting != null && chunk.getPersistedStatus() == ChunkStatus.INITIALIZE_LIGHT;
-            LevelChunkSection[] staged = sections.clone();
-            boolean[] copied = new boolean[sections.length];
+            boolean skipReplaySections = replays && workerCheckedLightReplay;
+            LevelChunkSection[] staged = skipReplaySections ? null : sections.clone();
+            boolean[] copied = skipReplaySections ? null : new boolean[sections.length];
             int nSec = r.vi();
+            if (nSec > 64) {
+                throw new IllegalStateException("bad changed-section count " + nSec);
+            }
             for (int j = 0; j < nSec; j++) {
                 int si = r.vi();
-                int mode = r.u8();
-                if (si >= sections.length || sections[si] == null) {
+                if (si >= sectionLimit || si >= sections.length || sections[si] == null) {
                     throw new IllegalStateException("FDF1 destination section");
                 }
-                if (!copied[si]) {
-                    staged[si] = sections[si].copy();
-                    copied[si] = true;
-                }
+                int mode = r.u8();
                 if (mode == 0) {
                     int n = r.vi();
-                    for (int v = 0; v < n; v++) {
-                        int at = r.u16();
-                        BlockState state = requireState(ids, r.vi());
-                        staged[si].setBlockState(at & 15, at >> 8, (at >> 4) & 15, state, false);
+                    if (n > 4096) {
+                        throw new IllegalStateException("bad voxel count " + n);
+                    }
+                    if (skipReplaySections) {
+                        for (int v = 0; v < n; v++) {
+                            if (r.u16() >= 4096) {
+                                throw new IllegalStateException("bad voxel index");
+                            }
+                            r.vi();
+                        }
+                    } else {
+                        if (!copied[si]) {
+                            staged[si] = sections[si].copy();
+                        }
+                        for (int v = 0; v < n; v++) {
+                            int at = r.u16();
+                            if (at >= 4096) {
+                                throw new IllegalStateException("bad voxel index");
+                            }
+                            BlockState state = requireState(ids, r.vi());
+                            staged[si].setBlockState(at & 15, at >> 8, (at >> 4) & 15, state, false);
+                        }
                     }
                     prepared.voxels += n;
+                } else if (mode == 1) {
+                    if (skipReplaySections) {
+                        skipContainer(r);
+                    } else {
+                        // Keep the detached biome palette from the original copy path. The
+                        // old block palette and counters are discarded by a full replacement.
+                        var biomes = copied[si] ? staged[si].getBiomes() : sections[si].getBiomes().copy();
+                        staged[si] = new LevelChunkSection(readContainer(r, blocks), biomes);
+                    }
                 } else {
-                    staged[si] = new LevelChunkSection(readContainer(r, blocks), staged[si].getBiomes());
+                    throw new IllegalStateException("bad section mode " + mode);
+                }
+                if (!skipReplaySections) {
+                    copied[si] = true;
                 }
                 prepared.sections++;
-                int index = si;
-                LevelChunkSection section = staged[si];
-                if (!replays) addCommit(commit, "section", afterMutation -> {
-                    sections[index] = section;
-                    afterMutation.run();
-                }, () -> {
-                    LevelChunkSection before = sections[index];
-                    return () -> sections[index] = before;
-                });
+                if (!replays) {
+                    int index = si;
+                    LevelChunkSection section = staged[si];
+                    addCommit(commit, "section", afterMutation -> {
+                        sections[index] = section;
+                        afterMutation.run();
+                    }, () -> {
+                        LevelChunkSection before = sections[index];
+                        return () -> sections[index] = before;
+                    });
+                }
             }
-            if (replays) lighting.validate(chunk, sections, staged);
+            if (replays && !workerCheckedLightReplay) lighting.validate(chunk, sections, staged);
             int mask = r.u8();
+            if ((mask & ~0x3f) != 0) {
+                throw new IllegalStateException("bad heightmap mask " + mask);
+            }
             for (int t = 0; t < types.length; t++) {
                 if ((mask & (1 << t)) != 0) {
                     Heightmap.Types type = types[t];
                     int n = r.vi();
-                    Heightmap heightmap = new Heightmap(chunk, type);
-                    if (n != heightmap.getRawData().length) {
-                        throw new IllegalStateException("FDF1 heightmap length");
+                    if (n <= 0 || n > 4096) {
+                        throw new IllegalStateException("bad heightmap size " + n);
                     }
-                    long[] raw = new long[n];
-                    for (int i = 0; i < n; i++) {
-                        raw[i] = r.i64();
-                    }
-                    heightmap.setRawData(chunk, type, raw);
-                    for (int z = 0; z < 16; z++) {
-                        for (int x = 0; x < 16; x++) {
-                            int y = heightmap.getFirstAvailable(x, z);
-                            if (y < chunk.getMinY() || (long) y > (long) chunk.getMinY() + chunk.getHeight()) {
-                                throw new IllegalStateException("FDF1 heightmap value");
-                            }
+                    if (skipReplaySections) {
+                        r.skip(Math.multiplyExact(n, 8));
+                    } else {
+                        long[] raw;
+                        if (workerCheckedHeightmaps) {
+                            // The worker used the same live height after the header's bounds check.
+                            raw = new long[n];
+                            for (int i = 0; i < n; i++) raw[i] = r.i64();
+                        } else {
+                            raw = readAndValidateHeightmap(r, n, chunk, type);
                         }
-                    }
-                    if (!replays) addCommit(commit, "heightmap", afterMutation -> {
-                        chunk.setHeightmap(type, raw);
-                        afterMutation.run();
-                    }, () -> {
-                        Heightmap previous = null;
-                        for (Map.Entry<Heightmap.Types, Heightmap> entry : chunk.getHeightmaps()) {
-                            if (entry.getKey() == type) {
-                                previous = entry.getValue();
-                                break;
+                        if (!replays) addCommit(commit, "heightmap", afterMutation -> {
+                            chunk.setHeightmap(type, raw);
+                            afterMutation.run();
+                        }, () -> {
+                            Heightmap previous = null;
+                            for (Map.Entry<Heightmap.Types, Heightmap> entry : chunk.getHeightmaps()) {
+                                if (entry.getKey() == type) {
+                                    previous = entry.getValue();
+                                    break;
+                                }
                             }
-                        }
-                        boolean hadMap = previous != null;
-                        Heightmap oldHeightmap = previous;
-                        long[] oldRaw = previous == null ? null : previous.getRawData().clone();
-                        return () -> ((FeaturesRollbackAccess263.HeightmapAccess) chunk)
-                                .gaius$restoreHeightmap(type, oldHeightmap, oldRaw, hadMap);
-                    });
+                            boolean hadMap = previous != null;
+                            Heightmap oldHeightmap = previous;
+                            long[] oldRaw = previous == null ? null : previous.getRawData().clone();
+                            return () -> ((FeaturesRollbackAccess263.HeightmapAccess) chunk)
+                                    .gaius$restoreHeightmap(type, oldHeightmap, oldRaw, hadMap);
+                        });
+                    }
                 }
             }
             int nBe = r.vi();
+            if (nBe > 4096) {
+                throw new IllegalStateException("bad block-entity count " + nBe);
+            }
             for (int j = 0; j < nBe; j++) {
                 int op = r.u8();
+                if (op > 2) {
+                    throw new IllegalStateException("bad block-entity op " + op);
+                }
                 BlockPos p = readPosition(r, chunk);
                 if (op == 0) {
                     CompoundTag tag = readDiffNbt(r);
@@ -1412,6 +1490,9 @@ public final class FeaturesCodec263 {
                     },
                             () -> captureBlockEntityUndo(chunk, p));
                 } else if (op == 1) {
+                    if (staged == null) {
+                        throw new IllegalStateException("FDF1 block-entity op 1 requires staged section");
+                    }
                     CompoundTag tag = readDiffNbt(r);
                     requireNbtPosition(tag, p);
                     int si = chunk.getSectionIndex(p.getY());
@@ -1435,6 +1516,9 @@ public final class FeaturesCodec263 {
                 prepared.beOps++;
             }
             int nPost = r.vi();
+            if (nPost > 4096) {
+                throw new IllegalStateException("bad post-processing count " + nPost);
+            }
             for (int j = 0; j < nPost; j++) {
                 BlockPos p = readPosition(r, chunk);
                 addCommit(commit, "post-processing", afterMutation -> {
@@ -1450,14 +1534,24 @@ public final class FeaturesCodec263 {
             @SuppressWarnings("unchecked")
             ProtoChunkTicks<Block> bt = (ProtoChunkTicks<Block>) chunk.getBlockTicks();
             int nb = r.vi();
+            if (nb > 4096) {
+                throw new IllegalStateException("bad tick count " + nb);
+            }
             for (int j = 0; j < nb; j++) {
                 int typeId = r.vi();
+                if (typeId > 1_000_000) {
+                    throw new IllegalStateException("bad tick type");
+                }
                 Block type = BuiltInRegistries.BLOCK.byId(typeId);
                 if (type == null || BuiltInRegistries.BLOCK.getId(type) != typeId) {
                     throw new IllegalStateException("FDF1 unknown block tick id");
                 }
                 BlockPos p = readPosition(r, chunk);
-                TickPriority priority = TickPriority.values()[r.u8()];
+                int priorityIndex = r.u8();
+                if (priorityIndex >= priorities.length) {
+                    throw new IllegalStateException("bad tick priority");
+                }
+                TickPriority priority = priorities[priorityIndex];
                 var tick = new net.minecraft.world.ticks.ScheduledTick<>(type, p, 0L, priority, 0L);
                 addCommit(commit, "block-tick", afterMutation -> {
                     int before = bt.count();
@@ -1477,14 +1571,24 @@ public final class FeaturesCodec263 {
             @SuppressWarnings("unchecked")
             ProtoChunkTicks<Fluid> ft = (ProtoChunkTicks<Fluid>) chunk.getFluidTicks();
             int nf = r.vi();
+            if (nf > 4096) {
+                throw new IllegalStateException("bad tick count " + nf);
+            }
             for (int j = 0; j < nf; j++) {
                 int typeId = r.vi();
+                if (typeId > 1_000_000) {
+                    throw new IllegalStateException("bad tick type");
+                }
                 Fluid type = BuiltInRegistries.FLUID.byId(typeId);
                 if (type == null || BuiltInRegistries.FLUID.getId(type) != typeId) {
                     throw new IllegalStateException("FDF1 unknown fluid tick id");
                 }
                 BlockPos p = readPosition(r, chunk);
-                TickPriority priority = TickPriority.values()[r.u8()];
+                int priorityIndex = r.u8();
+                if (priorityIndex >= priorities.length) {
+                    throw new IllegalStateException("bad tick priority");
+                }
+                TickPriority priority = priorities[priorityIndex];
                 var tick = new net.minecraft.world.ticks.ScheduledTick<>(type, p, 0L, priority, 0L);
                 addCommit(commit, "fluid-tick", afterMutation -> {
                     int before = ft.count();
@@ -1503,6 +1607,9 @@ public final class FeaturesCodec263 {
             }
         }
         int nPoi = r.vi();
+        if (nPoi > 4096) {
+            throw new IllegalStateException("bad POI count " + nPoi);
+        }
         for (int j = 0; j < nPoi; j++) {
             BlockPos p = new BlockPos(r.i32(), r.i32(), r.i32());
             long dx = (long) (p.getX() >> 4) - cx;
@@ -1567,6 +1674,25 @@ public final class FeaturesCodec263 {
     }
 
     /** Cheap structural check of a diff frame before anything is installed (header, chunk, framing end to end). */
+    private static long[] readAndValidateHeightmap(R reader, int words, ProtoChunk chunk, Heightmap.Types type) {
+        Heightmap heightmap = new Heightmap(chunk, type);
+        if (words != heightmap.getRawData().length) {
+            throw new IllegalStateException("FDF1 heightmap length");
+        }
+        long[] raw = new long[words];
+        for (int i = 0; i < words; i++) raw[i] = reader.i64();
+        heightmap.setRawData(chunk, type, raw);
+        for (int z = 0; z < 16; z++) {
+            for (int x = 0; x < 16; x++) {
+                int y = heightmap.getFirstAvailable(x, z);
+                if (y < chunk.getMinY() || (long) y > (long) chunk.getMinY() + chunk.getHeight()) {
+                    throw new IllegalStateException("FDF1 heightmap value");
+                }
+            }
+        }
+        return raw;
+    }
+
     public static void validateDiff(byte[] diff, int cx, int cz) {
         validateDiff(diff, cx, cz, 64);
     }

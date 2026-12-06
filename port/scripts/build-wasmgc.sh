@@ -628,7 +628,8 @@ fi
 # GAIUS_SHADER_TOOLCHAIN_STRICT=1 makes that an error.
 render_seam="$(jq -r '.renderSeam // "none"' "$GAIUS_VERSION_PROFILE" | tr -d '\r')"
 shader_front="$(jq -r '.shaderFront // ""' "$GAIUS_VERSION_PROFILE" | tr -d '\r')"
-if [[ "$role" == client && "$render_seam" != none && "$shader_front" == blaze3d* ]]; then
+if [[ "$role" == client && "$render_seam" != none &&
+      ( "$shader_front" == blaze3d* || ( "$version" == 26.3 && "${GAIUS_SHADER2-1}" != 0 ) ) ]]; then
   if bash "$root/port/scripts/build-wasm-shader-toolchain.sh" --work "$role_root/shader-toolchain"       --dist "$dist" >"$role_root/shader-toolchain.log" 2>&1; then
     echo "shader toolchain for the WebGPU front-end ($shader_front) staged in $dist" | tee -a "$timings"
   elif [[ "${GAIUS_SHADER_TOOLCHAIN_STRICT:-}" == "1" ]]; then

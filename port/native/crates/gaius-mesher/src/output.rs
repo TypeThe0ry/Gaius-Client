@@ -172,8 +172,9 @@ impl Output {
                 b[8..12].copy_from_slice(&to_abgr(vert.color).to_le_bytes());
                 b[12..14].copy_from_slice(&quantize_uv(vert.u).to_le_bytes());
                 b[14..16].copy_from_slice(&quantize_uv(vert.v).to_le_bytes());
-                b[16..18].copy_from_slice(&(smooth_block(vert.light) as u16).to_le_bytes());
-                b[18..20].copy_from_slice(&(smooth_sky(vert.light) as u16).to_le_bytes());
+                // The unused high byte of each channel carries the opt-in shader-pack tag (zero otherwise).
+                b[16..18].copy_from_slice(&((smooth_block(vert.light) | (vert.light & 0xFF00)) as u16).to_le_bytes());
+                b[18..20].copy_from_slice(&((smooth_sky(vert.light) | ((vert.light >> 16) & 0xFF00)) as u16).to_le_bytes());
             }
             out.compact.extend_from_slice(&bytes);
         }

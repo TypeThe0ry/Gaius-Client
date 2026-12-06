@@ -61,7 +61,7 @@ class BrowserLogUtils263Test(unittest.TestCase):
         for log, api in ((self.api, self.api), (self.log, self.log)):
             failed = self.generate(log, api, self.output, check=False)
             self.assertNotEqual(failed.returncode, 0)
-            self.assertIn('wrong 26.3 SHA-256', failed.stderr)
+            self.assertIn('wrong SHA-256:', failed.stderr)
             self.assertEqual(self.output.read_bytes(), b'previous result')
         # Exercise input protection on a disposable copy, not on the official cache.
         self.output.write_bytes(self.log.read_bytes())
@@ -122,14 +122,15 @@ class BrowserLogUtils263Test(unittest.TestCase):
         (inputs / 'libraries' / self.api.relative_to(libs)).write_bytes(b'wrong pin')
         failed = stage('26.3')
         self.assertNotEqual(failed.returncode, 0)
-        self.assertIn('wrong 26.3 SHA-256', failed.stderr)
+        self.assertIn('wrong SHA-256:', failed.stderr)
         self.assertEqual(output.read_bytes(), expected)
 
-        # Change only the selector: other versions still dispatch to the generic overlay.
+        # The public fixture lacks the private LogUtils override. Earlier profiles
+        # use the same pinned recipe in this checkout, so restore the valid input.
+        shutil.copyfile(self.api, inputs / 'libraries' / self.api.relative_to(libs))
         legacy = stage('26.2')
         self.assertEqual(legacy.returncode, 0, legacy.stderr)
-        self.assertIn('Using unmodified mojang-logging base', legacy.stdout)
-        self.assertEqual(output.read_bytes(), self.log.read_bytes())
+        self.assertEqual(output.read_bytes(), expected)
 
 
 if __name__ == '__main__':

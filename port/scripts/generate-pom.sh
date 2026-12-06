@@ -250,6 +250,17 @@ stage_profile_sources() {
     --profile "$(maven_path "$GAIUS_VERSION_PROFILE")" --target "$teavm_target" \
     --out "$(maven_path "$staging")" >&2 \
     || exit 1
+  if [[ "${GAIUS_SHADER2-1}" != 0 && "$version" == 26.3 && "$teavm_target" == wasmgc &&
+        "${GAIUS_TEAVM_ROLE:-client}" != singleplayer-worker ]]; then
+    # Opt-in shader packs: tag the mesh kernel's model table (see Shader2Bits.augmentTable). One exact text edit.
+    local exporter
+    exporter="$(find "$staging" -name ModelTableExporter.java | head -1)"
+    if [[ -n "$exporter" ]]; then
+      [[ "$(grep -c 'byte\[\] bytes = writer.encode();' "$exporter")" == 1 ]] \
+        || { echo "ModelTableExporter encode hook shape changed" >&2; exit 1; }
+      sed -i 's/byte\[\] bytes = writer.encode();/byte[] bytes = dev.gaius.browser.Shader2Bits.augmentTable(writer.encode());/' "$exporter"
+    fi
+  fi
   if [[ -d "$staged_source_directory" ]] \
       && diff -rq "$staged_source_directory" "$staging" >/dev/null 2>&1; then
     rm -rf "$staging"

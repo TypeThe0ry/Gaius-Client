@@ -200,7 +200,7 @@
   function encodeFeatures(gen, frameBytes, jobId, mode, inline) {
     const bytes = toBytes(frameBytes);
     const chosenMode = mode === undefined ? 0 : mode | 0;
-    if (chosenMode < 0 || chosenMode > 2) throw new RangeError("features mode must be 0..2");
+    if (chosenMode < 0 || chosenMode > 4) throw new RangeError("features mode must be 0..4");
     return featureFrame(KINDS.features, jobId, gen, inline, 8 + bytes.length, (view, at) => {
       view.setUint8(at, chosenMode);
       view.setUint8(at + 1, 0);

@@ -87,13 +87,14 @@ public final class FeaturesJobFrontier<T> {
         }
 
         public void cancel() {
-            cancelJob(jobs.get(id));
+            Job job = jobs.get(id);
+            if (job != null) cancelJob(job);
         }
     }
 
     private final class Job {
-        private final Task<T> task;
-        private final Ticket ticket;
+        private Task<T> task;
+        private Ticket ticket;
         private final long timeout;
         private long submittedAt;
         private boolean awaiting;
@@ -118,6 +119,8 @@ public final class FeaturesJobFrontier<T> {
 
         private synchronized void terminate() {
             terminal = true;
+            task = null;
+            ticket = null;
             snapshot = null;
             diff = null;
             error = null;
@@ -157,7 +160,7 @@ public final class FeaturesJobFrontier<T> {
             int budget = jobs.size();
             for (int id = 0; id < budget; id++) {
                 Job job = jobs.get(id);
-                if (job.terminal) continue;
+                if (job == null || job.terminal) continue;
                 if (job.ticket.future.isCancelled()) {
                     cancelJob(job);
                 } else if (job.awaiting) {
@@ -188,7 +191,7 @@ public final class FeaturesJobFrontier<T> {
         try {
             if (!job.task.submit(job.snapshot, job::publish)) {
                 fallback(job, "submission declined");
-            } else if (job.published) {
+            } else if (job.published && !job.terminal) {
                 finishPublished(job);
             }
         } catch (FatalException error) {
@@ -259,11 +262,14 @@ public final class FeaturesJobFrontier<T> {
     }
 
     private void finish(Job job, T value, Throwable error) {
+        int id = job.ticket.id;
+        CompletableFuture<T> future = job.ticket.future;
         release(job);
-        frontier.installed(job.ticket.id);
+        jobs.set(id, null);
+        frontier.installed(id);
         afterPass(() -> {
-            if (error == null) job.ticket.future.complete(value);
-            else job.ticket.future.completeExceptionally(error);
+            if (error == null) future.complete(value);
+            else future.completeExceptionally(error);
         });
     }
 
@@ -277,9 +283,12 @@ public final class FeaturesJobFrontier<T> {
 
     private void cancelJob(Job job) {
         if (job.terminal) return;
+        int id = job.ticket.id;
+        CompletableFuture<T> future = job.ticket.future;
         release(job);
-        frontier.cancel(job.ticket.id);
-        afterPass(() -> job.ticket.future.cancel(false));
+        jobs.set(id, null);
+        frontier.cancel(id);
+        afterPass(() -> future.cancel(false));
     }
 
     private void afterPass(Runnable completion) {
@@ -316,7 +325,7 @@ public final class FeaturesJobFrontier<T> {
         try {
             for (int id = 0; id < jobs.size(); id++) {
                 Job job = jobs.get(id);
-                if (job.terminal) continue;
+                if (job == null || job.terminal) continue;
                 if (job.ticket.future.isCancelled()) cancelJob(job);
                 else if (job.awaiting) fallback(job, reason == null ? "transport polling unavailable" : reason);
             }
@@ -338,6 +347,9 @@ public final class FeaturesJobFrontier<T> {
     /** Cancels pending and submitted jobs; late callbacks become no-ops. */
     public void close() {
         closed = true;
-        for (int id = 0; id < jobs.size(); id++) cancelJob(jobs.get(id));
+        for (int id = 0; id < jobs.size(); id++) {
+            Job job = jobs.get(id);
+            if (job != null) cancelJob(job);
+        }
     }
 }

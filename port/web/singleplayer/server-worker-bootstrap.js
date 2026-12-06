@@ -994,6 +994,9 @@ root.onmessage = async (event) => {
   // so Mob-AI telemetry is available in both external-script and portable
   // Worker deployments without changing the normal release path.
   if (message && message.type === "diagnostic-config") {
+    if (!startAccepted && (message.gaiusGenOffload === "1" || message.gaiusGenOffload === "verify")) {
+      root.__gaiusGenOffload = message.gaiusGenOffload;
+    }
     if (!startAccepted && message.gaiusDebug === true) {
       root.__gaiusDebug = true;
     }
@@ -1019,6 +1022,11 @@ root.onmessage = async (event) => {
     }
     if (message.gaiusServerTickTelemetry === true) {
       root.__gaiusServerTickTelemetryEnabled = true;
+    }
+    // Set only from the client message: a staged site's Worker URL does not carry page flags.
+    if (!startAccepted && Number.isInteger(message.gaiusFrontier) &&
+        (message.gaiusFrontier === 0 || (message.gaiusFrontier >= 5 && message.gaiusFrontier <= 32))) {
+      root.__gaiusFrontierSlots = message.gaiusFrontier;
     }
     if (message.gaiusKernelTimeline !== undefined) {
       root.__gaiusKernelTimeline = message.gaiusKernelTimeline;
@@ -1979,6 +1987,8 @@ function handleControlMessage(event) {
             "tickWorkOver500MillisCount",
             "waitPhaseOver500MillisCount",
           ]),
+          ...(root.__gaiusServerTickTelemetry.frontier ? {frontier:
+            snapshotScalarTelemetry(root.__gaiusServerTickTelemetry.frontier)} : {}),
           sampledAtMillis,
         }
         : null,

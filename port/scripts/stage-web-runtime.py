@@ -43,6 +43,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -167,8 +168,8 @@ def stage(dist: Path, kernels: Path | None, wasm: bool | None = None,
         for source in sorted(quality.glob("*.js")):
             copy(source, dist / "runtime" / "quality" / source.name)
             staged.append(f"runtime/quality/{source.name}")
-    staged.extend(stage_webgpu(dist, translator))
     profile = profile or os.environ.get("GAIUS_MINECRAFT_VERSION")
+    staged.extend(stage_webgpu(dist, translator))
     if profile:
         table = json.loads(subprocess.check_output([
             "node", str(ROOT / "port/tools/kernelmirror/kernelmirror.mjs"), "table", "--profile", profile,
@@ -184,6 +185,23 @@ def stage(dist: Path, kernels: Path | None, wasm: bool | None = None,
             copy(source, dist / "kernels" / source.name)
             staged.append(f"kernels/{source.name}")
         copy(kernels / "kernels.json", dist / "kernels" / "kernels.json")
+    shader2_patcher = ROOT / "port/tools/shader2/pack/glue-mrt.mjs"
+    shader2 = wasm and profile == "26.3" and os.environ.get("GAIUS_SHADER2") != "0"
+    if shader2:
+        # Shader-pack builds: MRT/shadow hooks in the staged WebGPU glue and quality runtime.
+        subprocess.run(["node", str(shader2_patcher), str(dist)], check=True)
+    if wasm and profile == "26.3" and os.environ.get("GAIUS_TINTDROP") == "1":
+        target = dist / "runtime/webgpu/gpu-glue.js"
+        source = WEB / "runtime/webgpu/gpu-glue-tintdrop.js"
+        with tempfile.TemporaryDirectory(dir=dist) as temp_directory:
+            variant = Path(temp_directory) / source.name
+            copy(source, variant)
+            if shader2:
+                subprocess.run(["node", str(shader2_patcher), str(dist), str(variant)], check=True)
+            target.write_bytes(
+                b'if (new URL(globalThis.location.href).searchParams.get("gaiusTintDrop") === "1") {\n'
+                + variant.read_bytes() + b"\n} else {\n" + target.read_bytes() + b"\n}\n"
+            )
     manifest_path = dist / "kernels" / "kernels.json"
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

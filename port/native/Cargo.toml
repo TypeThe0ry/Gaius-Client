@@ -12,6 +12,7 @@ members = [
     "crates/gaius-png-wasm",
     "crates/gaius-shaderxlat",
     "crates/gaius-shaderxlat/wasm",
+    "crates/gaius-shaderxlat/compute",
     "crates/gaius-worldgen",
     "crates/gaius-worldgen-wasm",
 ]

@@ -252,6 +252,28 @@ fn initialized_light_requires_replay_and_later_statuses_still_decline() {
         Err(ExecError::Unsupported(_))
     ));
     assert_eq!(kernel.run(&f, Mode::Strict, false).unwrap().diff, original);
+
+    // FLAG_LIGHT_REPLAY_FEATURES (bit 2): records FLR1 writes/brightness for FEATURES neighbours (k != 4)
+    // so an in-flight FEATURES -> INITIALIZE_LIGHT transition can replay losslessly, while still requiring
+    // FLAG_LIGHT_REPLAY (bit 1) when a chunk is already INITIALIZE_LIGHT at snapshot time.
+    let mut feat = f.clone();
+    feat[46] = (feat[46] & !2) | 4;
+    feat[47] = 5; // neighbour 0 at FEATURES
+    let feat_replay = kernel.run(&feat, Mode::Strict, false).unwrap().diff;
+    assert!(feat_replay.ends_with(b"FLR1"));
+    validate_diff(&feat_replay).unwrap();
+    let wrapped = kernel.wrap_checked_diff(feat_replay.clone());
+    assert_eq!(&wrapped[..4], b"HGV2");
+    assert_eq!(u32::from_le_bytes(wrapped[12..16].try_into().unwrap()), 3);
+    let base_len = u32::from_le_bytes(feat_replay[feat_replay.len() - 8..feat_replay.len() - 4].try_into().unwrap()) as usize;
+    assert_eq!(&feat_replay[..base_len], original.as_slice());
+    let mut only_feat_on_lit = f.clone();
+    only_feat_on_lit[46] = (only_feat_on_lit[46] & !2) | 4;
+    only_feat_on_lit[47] = 6; // INITIALIZE_LIGHT without FLAG_LIGHT_REPLAY
+    assert!(matches!(
+        kernel.run(&only_feat_on_lit, Mode::Strict, false),
+        Err(ExecError::Unsupported(_))
+    ));
 }
 
 const SNAPSHOT_HEADER_LEN: usize = 47;

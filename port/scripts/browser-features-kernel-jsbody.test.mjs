@@ -5,7 +5,7 @@ import vm from "node:vm";
 
 const java = readFileSync(new URL("../src/main/java/dev/gaius/browser/kernel/worldgen/BrowserFeaturesKernel.java", import.meta.url), "utf8");
 const bodies = new Map();
-for (const match of java.matchAll(/@JSBody\(([^]*?)\)\s*private static native \w+ (\w+)\(/g)) {
+for (const match of java.matchAll(/@JSBody\(([^]*?)\)\s*(?:private|public) static native \w+ (\w+)\(/g)) {
   const annotation = match[1];
   const raw = /script\s*=\s*"""([^]*?)"""/.exec(annotation);
   const script = raw ? raw[1] : JSON.parse(/script\s*=\s*("(?:[^"\\]|\\.)*")/.exec(annotation)[1]);
@@ -13,7 +13,7 @@ for (const match of java.matchAll(/@JSBody\(([^]*?)\)\s*private static native \w
   const params = [...parameters.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
   bodies.set(match[2], {params, script});
 }
-assert.equal(bodies.size, 15, "execute every production JSBody");
+assert.equal(bodies.size, 16, "execute every production JSBody");
 
 function bridge(facade, mirror = {enabled: () => true}, globals = {}) {
   const context = vm.createContext({GaiusWorldgenKernel: facade, GaiusKernelMirror: mirror, ...globals});
@@ -70,6 +70,13 @@ function submit(b, bytes = new Int8Array([70, 83, 78, 49]), mode = 0, limit = 64
     (result) => results.push([...result]), (error) => errors.push(error));
   return {accepted, results, errors};
 }
+
+test("worker heightmap checks are consumed only in the enabled arm", () => {
+  for (const value of [undefined, '0', 'verify', '1']) {
+    const b = bridge(undefined, undefined, {__gaiusGenOffload: value});
+    assert.equal(b.useWorkerHeightmapChecks(), value === '1');
+  }
+});
 
 test("availability requires mirror, profile opt-in and a usable facade", () => {
   const good = {featuresEnabled: () => true, usable: () => true};

@@ -336,6 +336,9 @@ public final class BrowserFeaturesKernel {
             """)
     private static native boolean registerNative(int key, Int8Array image, int limit);
 
+    @JSBody(script = "return globalThis.__gaiusGenOffload === '1';")
+    public static native boolean useWorkerHeightmapChecks();
+
     @JSBody(params = "key", script = """
             var k = globalThis.GaiusWorldgenKernel;
             return !!k && typeof k.featuresUsable === 'function' && k.featuresUsable(key) === true;

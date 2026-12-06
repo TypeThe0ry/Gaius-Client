@@ -13,6 +13,7 @@ import dev.gaius.tools.patches.render.RenderpearlRenderPatches;
 import dev.gaius.tools.patches.render.RenderpearlShaderPatches;
 import dev.gaius.tools.patches.render.RenderpearlTerrainPatches;
 import dev.gaius.tools.patches.resources.RenderpearlResourcePatches;
+import dev.gaius.tools.patches.serverworker.PlayerTicketFrontierPatches;
 import dev.gaius.tools.patches.serverworker.RenderpearlServerWorkerPatches;
 import dev.gaius.tools.patches.worldgen.RenderpearlWorldgenPatches;
 import dev.gaius.tools.patches.worldgen.FeaturesStatusPatches;
@@ -197,6 +198,9 @@ public final class Minecraft263BrowserPatcher {
                 () -> RenderpearlNetworkPatches.patchDiscoveryServiceBrowser(jar, root));
         PatchRegistry.run("ServerPatches263.patchMobSpawnOverlayCache", "PERF js wasmgc >=26.3",
                 () -> RenderpearlServerWorkerPatches.patchMobSpawnOverlayCache(jar, root));
+        PatchRegistry.run("ServerPatches263.patchPlayerTicketFrontier",
+                "PERF js wasmgc 26.3",
+                () -> PlayerTicketFrontierPatches.apply(jar, root));
     }
 
     /** The ui group (work package P8): the mining hit sound shape and the vanilla pack layers. */

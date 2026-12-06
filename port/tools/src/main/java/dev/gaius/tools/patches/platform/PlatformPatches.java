@@ -2261,6 +2261,21 @@ public final class PlatformPatches {
             throw new IllegalStateException(
                     "Minecraft foreground resource reload overlay hook point was not found");
         }
+        if (Boolean.getBoolean("gaius.gmodHud")) {
+            MethodNode tick = find(node, "runTick", "(Z)V");
+            int returns = 0;
+            for (var instruction : tick.instructions.toArray()) {
+                if (instruction.getOpcode() != Opcodes.RETURN) continue;
+                InsnList hud = new InsnList();
+                hud.add(new VarInsnNode(Opcodes.ALOAD, 0));
+                hud.add(new MethodInsnNode(Opcodes.INVOKESTATIC,
+                        "dev/gaius/browser/BrowserGmodHud", "frame", "(Lnet/minecraft/client/Minecraft;)V", false));
+                tick.instructions.insertBefore(instruction, hud);
+                returns++;
+            }
+            if (returns == 0) throw new IllegalStateException("Missing runTick return for .gmod HUD");
+            tick.maxStack = Math.max(1, tick.maxStack);
+        }
         addMinecraftUiBridges(node);
         write(node, outputRoot.resolve("net/minecraft/client/Minecraft.class"));
     }

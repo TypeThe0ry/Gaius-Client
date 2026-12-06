@@ -1,0 +1,19 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Gaius Modrinth harness</title></head>
+<body style="background:#1d2b1d;color:#eee;font:14px system-ui">
+<canvas id="mc-canvas" width="640" height="360" tabindex="0"></canvas>
+<p>Harness page standing in for the game: the real gmod.js / gmod-ui.js, a recording shader-preview stub, and the opt-in Modrinth runtime.</p>
+<script>
+  // Recording stand-in for shader1b's GaiusShaderPreview (same importFile/open contract).
+  window.__shaderImports = [];
+  window.GaiusShaderPreview = Object.freeze({
+    importFile: async file => { window.__shaderImports.push({name: file.name, size: file.size}); return true; },
+    open() { window.__shaderOpened = (window.__shaderOpened || 0) + 1; }
+  });
+</script>
+<script src="../../web/runtime/gmod/gmod.js"></script>
+<script src="../../web/runtime/gmod/gmod-ui.js"></script>
+<script src="../../web/runtime/modrinth/core.js"></script>
+<script src="../../web/runtime/modrinth/ui.js"></script>
+<script src="../../web/runtime/modrinth/boot.js"></script>
+</body></html>

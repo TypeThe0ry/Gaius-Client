@@ -224,6 +224,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gaius-shaderxlat-compute-wasm"
+version = "0.4.0"
+dependencies = [
+ "gaius-kernel-abi",
+ "gaius-shaderxlat",
+ "naga",
+]
+
+[[package]]
 name = "gaius-shaderxlat-wasm"
 version = "0.4.0"
 dependencies = [

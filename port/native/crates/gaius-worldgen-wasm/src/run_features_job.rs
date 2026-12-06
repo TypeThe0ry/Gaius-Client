@@ -3,7 +3,7 @@
 //! Kind `WORLDGEN_FAMILY | 0x07`, the number the design reserved for the run job. Payload: a generator reference carrying
 //! the GFIR image (`job::write_ref`), `u8 mode` (0 = strict: the chunk declines unless every feature of its biome lists
 //! is implemented; 1 = partial: unimplemented features are skipped, for the skip-list oracle; 2 = decode only, the reply
-//! is the number of non-empty sections as a `u32`: a timing aid), three bytes of padding,
+//! is the number of non-empty sections as a `u32`: a timing aid; 3 = strict with optional heightmap validation header), three bytes of padding,
 //! `u32 frame length`, the FSN1 frame. The reply is the FDF1 frame. A chunk the kernel cannot execute exactly is
 //! `BadPayload` with a `features-declined:` message (the Java suffix then runs); nothing partial is returned.
 //!
@@ -14,6 +14,7 @@ use std::cell::RefCell;
 
 use gaius_kernel_abi::{kind, KernelError, Status};
 use gaius_worldgen::features::exec::kernel::{Kernel, Mode};
+use gaius_worldgen::features::exec::diff::{wrap_checked_diff, wrap_checked_heightmaps};
 use gaius_worldgen::features::exec::SnapshotWorld;
 
 use crate::features_job::environment;
@@ -34,8 +35,9 @@ fn bad(message: impl Into<String>) -> KernelError {
 pub fn run_features(payload: &[u8]) -> Result<Vec<u8>, KernelError> {
     let mut cursor = Cursor::new(payload);
     let reference = read_ref(&mut cursor)?;
-    let mode = match cursor.u8()? {
-        0 => Some(Mode::Strict),
+    let wire_mode = cursor.u8()?;
+    let mode = match wire_mode {
+        0 | 3 | 4 => Some(Mode::Strict),
         1 => Some(Mode::Partial),
         2 => None,
         other => return Err(bad(format!("unknown features mode {other}"))),
@@ -55,7 +57,19 @@ pub fn run_features(payload: &[u8]) -> Result<Vec<u8>, KernelError> {
             .decode_only(frame)
             .map(|sections| (sections as u32).to_le_bytes().to_vec()),
     };
-    WORLD.with(|w| *w.borrow_mut() = kernel.take_world());
+    let world = kernel.take_world();
+    let result = result.map(|diff| {
+        if let Some(world) = world.as_ref() {
+            if wire_mode == 4 {
+                return wrap_checked_diff(diff, world);
+            }
+            if wire_mode == 3 {
+                return wrap_checked_heightmaps(diff, world);
+            }
+        }
+        diff
+    });
+    WORLD.with(|w| *w.borrow_mut() = world);
     result.map_err(|e| bad(format!("features-declined:{e}")))
 }
 
@@ -163,6 +177,13 @@ mod tests {
         assert!(first.len() > 1000);
         let strict = run_features(&payload(&image, false, &frame, 0)).unwrap();
         assert_eq!(strict, first);
+        let hgv1 = run_features(&payload(&image, false, &frame, 3)).unwrap();
+        assert_eq!(&hgv1[..4], b"HGV1");
+        assert_eq!(&hgv1[12..], strict.as_slice());
+        let hgv2 = run_features(&payload(&image, false, &frame, 4)).unwrap();
+        assert_eq!(&hgv2[..4], b"HGV2");
+        assert_eq!(u32::from_le_bytes(hgv2[12..16].try_into().unwrap()), 3);
+        assert_eq!(&hgv2[16..], strict.as_slice());
         let e = run_features(&payload(&image, false, &frame[..frame.len() / 2], 1)).unwrap_err();
         assert!(format!("{e:?}").contains("features-declined"), "{e:?}");
         let e = run_features(&payload(&image, false, &frame, 7)).unwrap_err();

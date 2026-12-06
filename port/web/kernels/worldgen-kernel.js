@@ -965,7 +965,9 @@
       : (ArrayBuffer.isView(frameBytes)
         ? new Uint8Array(frameBytes.buffer, frameBytes.byteOffset, frameBytes.byteLength).slice()
         : (frameBytes instanceof ArrayBuffer ? frameBytes.slice(0) : frameBytes));
-    const chosenMode = mode === undefined ? 0 : mode;
+    const requestedMode = mode === undefined ? 0 : mode;
+    const offload = global.__gaiusGenOffload;
+    const chosenMode = requestedMode === 0 && (offload === "1" || offload === "verify") ? 4 : requestedMode;
     const J = global.GaiusWorldgenJob;
     const execFeatures = typeof J.featuresView === "function" ? J.featuresView : J.features;
     submit("FEATURES", key, cx, cz, Math.max(64 * 1024, bytes && bytes.byteLength || 0),

@@ -3560,6 +3560,9 @@ public final class GaiusPatcher {
             sections.add(src[21]);
             sections.add(src[22]);
             sections.add(src[23]);
+            for (int i = 24; i < src.length; i++) {
+                sections.add(src[i]);
+            }
             try {
                 createDirectories(target.getParent());
                 Files.writeString(target, String.join("\n\n", sections), java.nio.charset.StandardCharsets.UTF_8);

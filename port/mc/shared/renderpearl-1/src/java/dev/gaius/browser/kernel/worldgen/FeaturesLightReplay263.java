@@ -36,7 +36,11 @@ final class FeaturesLightReplay263 {
         }
     }
 
-    record Result(byte[] diff, List<Write> writes, List<LightRead> brightnessReads) {
+    record Result(byte[] payload, int diffStart, int diffEnd, List<Write> writes, List<LightRead> brightnessReads) {
+        byte[] diff() {
+            return Arrays.copyOfRange(payload, diffStart, diffEnd);
+        }
+
         boolean matchesBrightness(WorldGenRegion region) {
             for (LightRead read : brightnessReads) {
                 if (!read.matches(region)) return false;
@@ -78,13 +82,26 @@ final class FeaturesLightReplay263 {
     private FeaturesLightReplay263() {}
 
     static Result decode(byte[] payload, ChunkAccess[] chunks, WorldGenRegion region) {
-        if (payload.length < 8) throw new IllegalArgumentException("missing FLR1 footer");
-        R footer = new R(payload, payload.length - 8, payload.length);
+        return decode(payload, 0, payload == null ? 0 : payload.length, chunks, region);
+    }
+
+    static Result decode(byte[] payload, int start, int end, ChunkAccess[] chunks, WorldGenRegion region) {
+        return decode(payload, start, end, chunks, region, false);
+    }
+
+    static Result decode(byte[] payload, int start, int end, ChunkAccess[] chunks, WorldGenRegion region,
+            boolean allowFeaturesNeighbours) {
+        if (payload == null || start < 0 || end < start || end > payload.length || end - start < 8) {
+            throw new IllegalArgumentException("missing FLR1 footer");
+        }
+        int length = end - start;
+        R footer = new R(payload, end - 8, end);
         int diffLength = footer.i32();
-        if (footer.i32() != MAGIC || diffLength < 21 || diffLength >= payload.length - 8) {
+        if (footer.i32() != MAGIC || diffLength < 21 || diffLength >= length - 8) {
             throw new IllegalArgumentException("invalid FLR1 footer");
         }
-        R trailer = new R(payload, diffLength, payload.length - 8);
+        int diffEnd = start + diffLength;
+        R trailer = new R(payload, diffEnd, end - 8);
         int count = trailer.vi();
         if (count < 0 || count > trailer.remaining() / 14) throw new IllegalArgumentException("invalid FLR1 write count");
         var ids = region.getLevel().palettedContainerFactory().blockStatesStrategy().globalMap();
@@ -100,11 +117,16 @@ final class FeaturesLightReplay263 {
             int id = trailer.vi();
             BlockState state = ids.byId(id);
             int mode = trailer.u8();
-            if (!(chunk instanceof ProtoChunk proto) || chunk.getPersistedStatus() != ChunkStatus.INITIALIZE_LIGHT
+            if (!(chunk instanceof ProtoChunk proto)
                     || chunk.isOutsideBuildHeight(pos.getY()) || state == null || ids.getId(state) != id || mode > 1) {
                 throw new IllegalArgumentException("invalid FLR1 write");
             }
-            writes.add(new Write(proto, pos, state, mode != 0));
+            ChunkStatus persisted = chunk.getPersistedStatus();
+            if (persisted == ChunkStatus.INITIALIZE_LIGHT) {
+                writes.add(new Write(proto, pos, state, mode != 0));
+            } else if (!(allowFeaturesNeighbours && chunk != chunks[4] && persisted == ChunkStatus.FEATURES)) {
+                throw new IllegalArgumentException("invalid FLR1 write");
+            }
         }
         int reads = trailer.vi();
         if (reads < 0 || reads != trailer.remaining() / 13 || trailer.remaining() % 13 != 0) {
@@ -120,7 +142,7 @@ final class FeaturesLightReplay263 {
             }
             positions.add(new LightRead(pos, mode != 0));
         }
-        return new Result(Arrays.copyOf(payload, diffLength), writes, positions);
+        return new Result(payload, start, diffEnd, writes, positions);
     }
 
     private static BlockPos readPos(R r) {

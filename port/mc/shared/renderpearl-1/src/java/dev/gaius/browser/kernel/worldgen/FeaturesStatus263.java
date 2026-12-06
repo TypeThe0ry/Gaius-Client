@@ -611,6 +611,7 @@ public final class FeaturesStatus263 {
         boolean prefix;
         FeaturesStructurePhase263 phase;
         boolean lightReplay;
+        boolean featuresLightReplay;
         final ChunkStatus[] statuses = new ChunkStatus[9];
         String reason;
 
@@ -641,6 +642,7 @@ public final class FeaturesStatus263 {
                     return null;
                 }
                 lightReplay |= status == ChunkStatus.INITIALIZE_LIGHT;
+                if (k != 4 && status == ChunkStatus.FEATURES) featuresLightReplay = true;
             }
             phase = FeaturesStructurePhase263.plan(region, structures, center);
             reason = phase.decline();
@@ -666,6 +668,7 @@ public final class FeaturesStatus263 {
             if (subTick < 0) { reason = "SUBTICK_UNAVAILABLE"; return null; }
             int flags = structures.shouldGenerateStructures() ? FeaturesCodec263.FLAG_GENERATE_STRUCTURES : 0;
             if (lightReplay) flags |= FeaturesCodec263.FLAG_LIGHT_REPLAY;
+            if (featuresLightReplay) flags |= FeaturesCodec263.FLAG_LIGHT_REPLAY_FEATURES;
             snapshot = FeaturesCodec263.encodeSnapshot(slot.level, chunks, subTick, flags,
                     FeaturesCodec263.mutate("drop-ticks"), phase.frame(), regionRandom);
             return snapshot;
@@ -710,30 +713,67 @@ public final class FeaturesStatus263 {
             if (regionRandom != null && !regionRandom.equals(FeaturesCountingRandom263.capture(access.gaius$regionRandom()))) {
                 throw new FeaturesJobFrontier.DiffRejectedException("REGION_RANDOM_CONSUMED", null);
             }
+            boolean liveLightReplay = lightReplay;
             for (int k = 0; k < chunks.length; k++) {
-                if (chunks[k].getPersistedStatus() != statuses[k]) {
-                    throw new FeaturesJobFrontier.DiffRejectedException("NEIGHBOUR_STATUS_OR_BLENDER", null);
+                ChunkStatus current = chunks[k].getPersistedStatus();
+                if (current == statuses[k]) continue;
+                // INITIALIZE_LIGHT has dependency radius 0 and only attaches the light engine without
+                // mutating blocks, heightmaps, block entities or ticks. Because FLAG_LIGHT_REPLAY_FEATURES
+                // recorded FLR1 writes and brightness reads for FEATURES neighbours, we can replay onto
+                // newly initialized neighbours after checking live brightness instead of falling back.
+                if (k != 4 && featuresLightReplay
+                        && statuses[k] == ChunkStatus.FEATURES
+                        && current == ChunkStatus.INITIALIZE_LIGHT
+                        && chunks[k].getClass() == ProtoChunk.class
+                        && chunks[k].getBlendingData() == null
+                        && !chunks[k].isUpgrading()
+                        && chunks[k].getBelowZeroRetrogen() == null) {
+                    liveLightReplay = true;
+                    continue;
                 }
+                throw new FeaturesJobFrontier.DiffRejectedException("NEIGHBOUR_STATUS_OR_BLENDER", null);
             }
             FeaturesLightReplay263.Result lighting = null;
             FeaturesCodec263.PreparedDiff prepared;
+            int diffStart = 0;
+            int diffEnd = diff.length;
+            boolean workerCheckedHeightmaps = false;
+            boolean workerCheckedLightReplay = false;
             try {
-                if (lightReplay) {
-                    lighting = FeaturesLightReplay263.decode(diff, chunks, region);
-                    diff = lighting.diff();
+                FeaturesWorkerHeightmaps263.Result heightmaps = FeaturesWorkerHeightmaps263.unwrap(diff, chunks);
+                boolean allowWorkerChecks = BrowserFeaturesKernel.useWorkerHeightmapChecks();
+                if (heightmaps != null) {
+                    workerCheckedHeightmaps = heightmaps.matches() && allowWorkerChecks;
+                    workerCheckedLightReplay = heightmaps.lightReplayChecked() && allowWorkerChecks;
+                    diffStart = heightmaps.diffStart();
+                    diffEnd = heightmaps.diffEnd();
                 }
-                prepared = FeaturesCodec263.prepareDiff(slot.level, chunks, diff, lighting);
+                if (lightReplay || featuresLightReplay) {
+                    lighting = FeaturesLightReplay263.decode(diff, diffStart, diffEnd, chunks, region,
+                            featuresLightReplay);
+                    diffEnd = lighting.diffEnd();
+                }
             } catch (RuntimeException error) {
                 throw new FeaturesJobFrontier.DiffRejectedException("invalid FDF1", error);
             }
-            if (lighting != null && !lighting.matchesBrightness(region)) {
+            if (liveLightReplay && lighting != null && !lighting.matchesBrightness(region)) {
                 // FLR1 records the kernel's assumed branches. Re-run the suffix with live brightness if one differs.
                 throw new FeaturesJobFrontier.DiffRejectedException("LIGHT_BRIGHTNESS_MISMATCH", null);
             }
-            FeaturesVerify263.Result verification = BrowserFeaturesKernel.verifyEnabled()
+            try {
+                prepared = FeaturesCodec263.prepareDiff(slot.level, chunks, diff, diffStart, diffEnd,
+                        liveLightReplay ? lighting : null, workerCheckedHeightmaps, workerCheckedLightReplay);
+            } catch (RuntimeException error) {
+                throw new FeaturesJobFrontier.DiffRejectedException("invalid FDF1", error);
+            }
+            boolean verifyEnabled = BrowserFeaturesKernel.verifyEnabled();
+            byte[] verifyDiff = verifyEnabled
+                    ? (diffStart == 0 && diffEnd == diff.length ? diff : java.util.Arrays.copyOfRange(diff, diffStart, diffEnd))
+                    : null;
+            FeaturesVerify263.Result verification = verifyEnabled
                     && !BrowserFeaturesKernel.verifyBackground()
                     ? FeaturesVerify263.verifyWithRegionRandom(slot.level, slot.generator, slot.range, region,
-                            structures, phase, regionRandom, chunks, snapshot, diff) : null;
+                            structures, phase, regionRandom, chunks, snapshot, verifyDiff) : null;
             if (verification != null && verification.outcome == FeaturesVerify263.Outcome.MISMATCH) {
                 recordVerification(verification);
                 throw new FeaturesJobFrontier.DiffRejectedException(verification.reason, null);
@@ -744,10 +784,10 @@ public final class FeaturesStatus263 {
                 throw new FeaturesJobFrontier.DiffRejectedException(error.getMessage(), error);
             }
             // Live light-engine tasks cannot be rolled back. Replay only after the reversible transaction succeeds.
-            if (lighting != null) lighting.apply();
+            if (liveLightReplay && lighting != null) lighting.apply();
             if (verification != null) recordVerification(verification);
-            else if (BrowserFeaturesKernel.verifyEnabled() && BrowserFeaturesKernel.verifyBackground()) {
-                enqueueBackgroundVerify(slot, phase, regionRandom, snapshot, diff, center.getPos());
+            else if (verifyEnabled && BrowserFeaturesKernel.verifyBackground()) {
+                enqueueBackgroundVerify(slot, phase, regionRandom, snapshot, verifyDiff, center.getPos());
             }
             snapshot = null;
             installed++;

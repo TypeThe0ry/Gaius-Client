@@ -272,6 +272,7 @@ port/scripts/fixtures/jsbody-minifier/pom.xml
 !patcher/recipes/legacy-js-263/patch-manifest.local.json
 !port/mc/profiles/*/kernel-mirror.lock
 !port/mc/profiles/*/patch-manifest*.json
+!port/mc/profiles/*/overlay-*.json
 !port/mc/profiles/*/spi.fingerprint
 !port/mc/profiles/*/usage.lock
 !port/native/kernel-classes/features.txt
