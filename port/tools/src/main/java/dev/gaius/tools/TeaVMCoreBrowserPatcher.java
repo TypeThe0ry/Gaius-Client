@@ -37,6 +37,7 @@ import org.objectweb.asm.tree.VarInsnNode;
  * <li>ClassInfoGenerator: reflection metadata generation skips a class-value type that is
  * absent.</li>
  * <li>InMemoryVirtualFileSystem.getFile restores persisted files on demand.</li>
+ * <li>WasmGC worker region files delegate synchronous access to chunked backing storage.</li>
  * <li>Role-level compiler options ({@link GaiusTeaVMOptions}): the TeaVM plugin
  * {@code <properties>} written by generate-pom.sh reach the compiler through the patched
  * {@code TeaVM.getPlatformTags} and {@code Renderer.setProperties}. They drive
@@ -81,6 +82,10 @@ import org.objectweb.asm.tree.VarInsnNode;
 public final class TeaVMCoreBrowserPatcher {
     private static final String CLASS =
             "org/teavm/backend/javascript/intrinsics/reflection/ClassInfoGenerator.class";
+    private static final String MEMORY_FILE = "org/teavm/runtime/fs/memory/InMemoryVirtualFile";
+    private static final String REGION_BLOCKS = "org/teavm/runtime/fs/memory/RegionFileBlocks";
+    private static final String REGION_BLOCKS_DESC = "L" + REGION_BLOCKS + ";";
+    private static final String REGION_BLOCKS_FIELD = "gaiusRegionBlocks";
     private static final String VFS_CLASS =
             "org/teavm/runtime/fs/memory/InMemoryVirtualFileSystem.class";
     private static final String ASYNC_FINDER_CLASS = "org/teavm/model/util/AsyncMethodFinder";
@@ -297,6 +302,10 @@ public final class TeaVMCoreBrowserPatcher {
         Path vfsOutput = patchRoot.resolve(VFS_CLASS);
         Files.createDirectories(vfsOutput.getParent());
         Files.write(vfsOutput, vfsWriter.toByteArray());
+        if (args.length > 2 && args[2].equals("wasmgc")) {
+            writePatched(patchRoot, MEMORY_FILE, patchRegionFileBlocks(readClass(jarPath, MEMORY_FILE)));
+        }
+
 
         writePatched(patchRoot, ASYNC_FINDER_CLASS,
                 patchAsyncMethodFinder(readClass(jarPath, ASYNC_FINDER_CLASS)));
@@ -410,6 +419,60 @@ public final class TeaVMCoreBrowserPatcher {
             Files.createDirectories(output.getParent());
             Files.write(output, writer.toByteArray());
         }
+    }
+
+    /** Retain the original VFS file and permission checks, changing only its storage dispatch. */
+    static ClassNode patchRegionFileBlocks(ClassNode node) {
+        requireField(node, "data", "[B");
+        requireField(node, "size", "I");
+        node.fields.add(new FieldNode(Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL,
+                REGION_BLOCKS_FIELD, REGION_BLOCKS_DESC, null, null));
+
+        MethodNode constructor = method(node, "<init>", "(Ljava/lang/String;)V");
+        AbstractInsnNode initialized = single(constructor, "constructor return",
+                insn -> insn.getOpcode() == Opcodes.RETURN);
+        InsnList init = new InsnList();
+        init.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        init.add(new VarInsnNode(Opcodes.ALOAD, 1));
+        init.add(new MethodInsnNode(Opcodes.INVOKESTATIC, REGION_BLOCKS, "create",
+                "(Ljava/lang/String;)" + REGION_BLOCKS_DESC, false));
+        init.add(new FieldInsnNode(Opcodes.PUTFIELD, MEMORY_FILE, REGION_BLOCKS_FIELD, REGION_BLOCKS_DESC));
+        constructor.instructions.insertBefore(initialized, init);
+
+        String accessorDesc = "Lorg/teavm/runtime/fs/VirtualFileAccessor;";
+        MethodNode open = method(node, "createAccessor", "(ZZZ)" + accessorDesc);
+        AbstractInsnNode denseAccessor = single(open, "original accessor allocation",
+                insn -> insn instanceof TypeInsnNode type && type.getOpcode() == Opcodes.NEW
+                        && type.desc.equals(MEMORY_FILE + "$1"));
+        LabelNode originalOpen = new LabelNode();
+        InsnList openBlocks = branchIfDense(originalOpen);
+        openBlocks.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        openBlocks.add(new VarInsnNode(Opcodes.ILOAD, 2)); // writable
+        openBlocks.add(new VarInsnNode(Opcodes.ILOAD, 3)); // append
+        openBlocks.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, REGION_BLOCKS, "open",
+                "(L" + MEMORY_FILE + ";ZZ)" + accessorDesc, false));
+        openBlocks.add(new InsnNode(Opcodes.ARETURN));
+        openBlocks.add(originalOpen);
+        openBlocks.add(new InsnNode(Opcodes.POP));
+        open.instructions.insertBefore(denseAccessor, openBlocks);
+
+        LabelNode originalLength = new LabelNode();
+        InsnList length = branchIfDense(originalLength);
+        length.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, REGION_BLOCKS, "length", "()I", false));
+        length.add(new InsnNode(Opcodes.IRETURN));
+        length.add(originalLength);
+        length.add(new InsnNode(Opcodes.POP));
+        method(node, "length", "()I").instructions.insert(length);
+        return node;
+    }
+
+    private static InsnList branchIfDense(LabelNode dense) {
+        InsnList insns = new InsnList();
+        insns.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        insns.add(new FieldInsnNode(Opcodes.GETFIELD, MEMORY_FILE, REGION_BLOCKS_FIELD, REGION_BLOCKS_DESC));
+        insns.add(new InsnNode(Opcodes.DUP));
+        insns.add(new JumpInsnNode(Opcodes.IFNULL, dense));
+        return insns;
     }
 
     private static void clearRewrittenMetadata(MethodNode method) {

@@ -932,7 +932,7 @@ cp "$teavm_core" "$teavm_core_output"
 java -classpath "$tool_classes:$asm_jar:$asm_tree_jar:$teavm_core" \
   dev.gaius.tools.TeaVMCoreBrowserPatcher \
   "$teavm_core_output" \
-  "$teavm_core_patches/org/teavm/backend/javascript/intrinsics/reflection/ClassInfoGenerator.class"
+  "$teavm_core_patches/org/teavm/backend/javascript/intrinsics/reflection/ClassInfoGenerator.class" "$teavm_target"
 jar --update --file "$teavm_core_output" -C "$teavm_core_patches" .
 
 jopt_simple_patches="$overlay_work/library-patches/jopt-simple"

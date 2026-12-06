@@ -3876,6 +3876,20 @@ def patch_index(
     ))
     text = apply_gaius_touch_controls(text)
     text = apply_gaius_world_archive(text)
+    fabric_marker = '  <script data-gaius-fabric="v1">'
+    if fabric_marker in text:
+        text = re.sub(re.escape(fabric_marker) + r".*?</script>\n", "", text, count=1, flags=re.S)
+    fabric_panel = os.environ.get("GAIUS_FABRIC_PANEL")
+    if fabric_panel:
+        # Only set by build-wasmgc.sh when GAIUS_FABRIC_MODS wove mods into the client: the build receipt is inlined
+        # next to the panel, which shows installed / injection hit / behaviour verified per mod.
+        receipt = Path(os.environ.get("GAIUS_FABRIC_RECEIPT", "")).read_text(encoding="utf-8")
+        script = "globalThis.__gaiusFabricReceipt = " + json.dumps(json.loads(receipt), sort_keys=True) + ";\n" \
+            + Path(fabric_panel).read_text(encoding="utf-8")
+        if "</script" in script.lower():
+            raise RuntimeError("Fabric panel contains a closing script tag")
+        text = replace_required(text, "</body>", fabric_marker + "\n" + script + "\n  </script>\n</body>",
+                                "Fabric panel")
     text = patch_release_version(text)
     text = patch_shader_toolchain_loader(text, classes_js, index, minecraft_version)
     from launcher_icons import embedded_links, replace_links
