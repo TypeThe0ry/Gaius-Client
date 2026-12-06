@@ -328,6 +328,19 @@
   var RECOVERY_BLOCK_BYTES = 64 * 1024;
   var RECOVERY_SHADOW_LIMIT = 384 * 1024 * 1024;
   var recoveryShadowBytes = 0;
+  // Opt-out switch (?gpuRecoveryShadow=0) for A/B profiling of CPU-side device-loss recovery
+  // shadow copies; default stays enabled (true).
+  var recoveryShadowMode = null;
+  function recoveryShadowEnabled() {
+    if (recoveryShadowMode !== null) return recoveryShadowMode;
+    try {
+      var param = new URLSearchParams(root.location ? root.location.search : "").get("gpuRecoveryShadow");
+      recoveryShadowMode = param !== "0" && param !== "off";
+    } catch (_) {
+      recoveryShadowMode = true;
+    }
+    return recoveryShadowMode;
+  }
   // GPU buffer metadata is kept beside the opaque handle.  The WebGPU object does not expose its
   // usage flags, while indirect compute needs to reject a vertex/uniform buffer before encoding.
   var gpuBufferMetadata = Object.create(null);
@@ -368,12 +381,33 @@
   }
 
   function shadowWrite(record, offset, source) {
-    if (!record || record.kind !== "buffer" || record.replayable === false) return;
+    if (!record || record.kind !== "buffer" || record.replayable === false || record.transient
+        || !recoveryShadowEnabled()) return;
     var bytes = source instanceof Uint8Array ? source : new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
     var targetOffset = offset;
     var end = Math.min(record.size, targetOffset + bytes.byteLength);
     if (targetOffset < 0 || end < targetOffset) { dropRecoveryShadow(record); return; }
+    if (end === targetOffset) return;
     record.shadowBlocks ||= Object.create(null);
+    // Fast path: write lies inside a single 64 KiB recovery block (most uniform/small uploads).
+    var firstBlock = Math.floor(targetOffset / RECOVERY_BLOCK_BYTES);
+    var lastBlock = Math.floor((end - 1) / RECOVERY_BLOCK_BYTES);
+    if (firstBlock === lastBlock) {
+      var blockStart0 = firstBlock * RECOVERY_BLOCK_BYTES;
+      var blockSize0 = Math.min(RECOVERY_BLOCK_BYTES, record.size - blockStart0);
+      var block0 = record.shadowBlocks[firstBlock];
+      if (!block0) {
+        if (recoveryShadowBytes + blockSize0 > RECOVERY_SHADOW_LIMIT) {
+          dropRecoveryShadow(record);
+          return;
+        }
+        block0 = record.shadowBlocks[firstBlock] = new Uint8Array(blockSize0);
+        recoveryShadowBytes += blockSize0;
+      }
+      var count0 = end - targetOffset;
+      block0.set(count0 === bytes.byteLength ? bytes : bytes.subarray(0, count0), targetOffset - blockStart0);
+      return;
+    }
     var sourceOffset = 0;
     while (targetOffset < end) {
       var blockIndex = Math.floor(targetOffset / RECOVERY_BLOCK_BYTES);
@@ -420,7 +454,7 @@
   }
 
   function rememberTextureWrite(record, write) {
-    if (!record || record.kind !== "texture" || record.replayable === false) return;
+    if (!record || record.kind !== "texture" || record.replayable === false || !recoveryShadowEnabled()) return;
     record.writes ||= [];
     if (recoveryShadowBytes + write.data.byteLength > RECOVERY_SHADOW_LIMIT) {
       dropRecoveryShadow(record);
@@ -598,9 +632,11 @@
     pipelineFailures: 0,
     pipelineFailureDetails: [],
     skippedDraws: 0,
-    // copyBufferToTexture calls, and the rows copied one by one for layouts tighter than 256 bytes.
+    // copyBufferToTexture calls, rows copied one by one for layouts tighter than 256 bytes,
+    // and narrow-row uploads batched into a single 256-byte-aligned copy via the staging ring.
     textureCopies: 0,
     textureCopyRows: 0,
+    textureCopyBatched: 0,
     // The core's downgrade table (count()): triangle fans drawn as indexed triangle lists, indexed
     // fans skipped (not through a sequential index buffer), POINTS pipelines (one pixel wide),
     // region clears, timestamp writes vanilla asked for (not recorded on WebGPU).
@@ -1893,8 +1929,11 @@
   G.createBuffer = function (size, usage, label) {
     var handle = put(G.device.createBuffer({ size: size, usage: usage, label: label || undefined }));
     gpuBufferMetadata[handle] = { size: size, usage: usage };
+    // Per-submit transient arena blocks are overwritten every submit and rotated immediately after,
+    // so they never need CPU shadow copies (device-loss recovery recreates them empty).
+    var isTransient = label === "gaius transient";
     return rememberResource(handle, {kind: "buffer", size: size, usage: usage, label: label || "",
-      replayable: true, shadowBlocks: Object.create(null)});
+      replayable: true, transient: isTransient, shadowBlocks: isTransient ? null : Object.create(null)});
   };
 
   G.destroyBuffer = function (handle) {
@@ -2031,10 +2070,10 @@
   }
 
   /**
-   * Copies data (an Int8Array) into a reserved range of size bytes (a multiple of 4, padding
-   * zeroed). Returns { block, offset } or null when the ring cannot take the write.
+   * Reserves a range of size bytes (a multiple of 4) in the mapped staging ring.
+   * Returns { block, offset } or null when the ring cannot take the reservation.
    */
-  function ringWrite(data, size) {
+  function ringReserve(size) {
     if (G.uploadMode !== "map" || size > ring.dedicatedMax) {
       return null;
     }
@@ -2066,15 +2105,27 @@
       }
       block.offset = offset + size;
     }
-    // A block remains mapped between submits. Reusing its full-range view avoids one typed-array
-    // wrapper per transient upload while preserving the exact byte range and zero padding.
-    var target = block.mapped;
-    target.set(data, offset);
-    if (data.byteLength < size) {
-      target.fill(0, offset + data.byteLength, offset + size);
-    }
     ring.submitBytes += size;
     return { block: block, offset: offset };
+  }
+
+  /**
+   * Copies data (an Int8Array) into a reserved range of size bytes (a multiple of 4, padding
+   * zeroed). Returns { block, offset } or null when the ring cannot take the write.
+   */
+  function ringWrite(data, size) {
+    var reserved = ringReserve(size);
+    if (reserved === null) {
+      return null;
+    }
+    // A block remains mapped between submits. Reusing its full-range view avoids one typed-array
+    // wrapper per transient upload while preserving the exact byte range and zero padding.
+    var target = reserved.block.mapped;
+    target.set(data, reserved.offset);
+    if (data.byteLength < size) {
+      target.fill(0, reserved.offset + data.byteLength, reserved.offset + size);
+    }
+    return reserved;
   }
 
   /** Uploads data (byteLength a multiple of 4) ahead of the commands of the next submit. */
@@ -2304,10 +2355,14 @@
     );
     G.stats.writeTextureCalls++;
     var record = resourceRecords[textureHandle];
-    if (record && record.kind === "texture") {
+    if (record && record.kind === "texture" && record.replayable !== false && recoveryShadowEnabled()) {
       var bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-      rememberTextureWrite(record, {mip: mip, layer: layer, x: x, y: y, width: width, height: height,
-        bytesPerRow: bytesPerRow, data: bytes.slice()});
+      if (recoveryShadowBytes + bytes.byteLength > RECOVERY_SHADOW_LIMIT) {
+        dropRecoveryShadow(record);
+      } else {
+        rememberTextureWrite(record, {mip: mip, layer: layer, x: x, y: y, width: width, height: height,
+          bytesPerRow: bytesPerRow, data: bytes.slice()});
+      }
     }
   };
 
@@ -4266,6 +4321,42 @@
       mirrorBufferTextureCopy(bufferHandle, offset, bytesPerRow, textureHandle, mip, layer,
         x, y, width, Math.max(height, 1));
       return;
+    }
+    // Batch narrow-row multi-row copies into a single 256-byte-aligned copyBufferToTexture via
+    // the staging ring when the source buffer has an up-to-date CPU shadow, avoiding height
+    // separate WebGPU command encodings while preserving exact pixels and command order.
+    var texRecord = resourceRecords[textureHandle];
+    var bpp = textureTexelBytes(texRecord && texRecord.format);
+    var rowBytes = width * bpp;
+    if (bpp > 0 && rowBytes > 0 && rowBytes <= bytesPerRow && G.uploadMode === "map") {
+      var paddedBytesPerRow = (rowBytes + 255) & ~255;
+      var paddedSize = paddedBytesPerRow * height;
+      if (paddedSize <= ring.dedicatedMax) {
+        var sourceBytes = shadowRead(resourceRecords[bufferHandle], offset,
+          bytesPerRow * (height - 1) + rowBytes);
+        if (sourceBytes) {
+          var staged = ringReserve(paddedSize);
+          if (staged !== null) {
+            var target = staged.block.mapped;
+            for (var r = 0; r < height; r++) {
+              target.set(sourceBytes.subarray(r * bytesPerRow, r * bytesPerRow + rowBytes),
+                staged.offset + r * paddedBytesPerRow);
+            }
+            commands.copyBufferToTexture(
+              { buffer: staged.block.buffer, offset: staged.offset, bytesPerRow: paddedBytesPerRow, rowsPerImage: height },
+              destination,
+              { width: width, height: height, depthOrArrayLayers: 1 }
+            );
+            G.stats.textureCopies++;
+            G.stats.textureCopyBatched++;
+            if (texRecord) {
+              rememberTextureWrite(texRecord, {mip: mip, layer: layer, x: x, y: y, width: width, height: height,
+                bytesPerRow: bytesPerRow, data: sourceBytes});
+            }
+            return;
+          }
+        }
+      }
     }
     for (var row = 0; row < height; row++) {
       commands.copyBufferToTexture(

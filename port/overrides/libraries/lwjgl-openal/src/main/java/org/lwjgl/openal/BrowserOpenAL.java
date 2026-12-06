@@ -128,6 +128,8 @@ public final class BrowserOpenAL {
               buffers: new Map(),
               sources: new Map(),
               resumeHooked: false,
+              userInteracted: false,
+              pendingPlays: new Set(),
               masterGainNode: null,
               graphPool: [],
               directionalAudio: false,
@@ -310,6 +312,81 @@ public final class BrowserOpenAL {
               }
               if (state.masterGainNode) setParam(state.masterGainNode.gain, state.listener.gain);
             }
+            function canCreateContextNow() {
+              if (state.context || state.userInteracted) return true;
+              if (typeof navigator !== 'undefined' && navigator.userActivation) {
+                return !!navigator.userActivation.hasBeenActive;
+              }
+              return true;
+            }
+            function decodePcmToAudioBuffer(ctx, bytes, channels, bits, frequency, frameCount) {
+              if (!ctx || !(frameCount > 0)) return null;
+              const audio = ctx.createBuffer(channels, frameCount, frequency);
+              if (bits === 16) {
+                const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+                for (var channel = 0; channel < channels; channel++) {
+                  var out = audio.getChannelData(channel);
+                  for (var frame = 0; frame < frameCount; frame++) {
+                    var offset = (frame * channels + channel) * 2;
+                    out[frame] = Math.max(-1, Math.min(1, view.getInt16(offset, true) / 32768));
+                  }
+                }
+              } else {
+                for (var channel = 0; channel < channels; channel++) {
+                  var out = audio.getChannelData(channel);
+                  for (var frame = 0; frame < frameCount; frame++) {
+                    out[frame] = ((bytes[frame * channels + channel] || 0) - 128) / 128;
+                  }
+                }
+              }
+              return audio;
+            }
+            function materializeBuffer(ctx, buffer) {
+              if (!buffer) return null;
+              if (buffer.audio) return buffer.audio;
+              const pending = buffer.pendingPcm;
+              if (!ctx || !pending) return null;
+              buffer.audio = decodePcmToAudioBuffer(
+                ctx, pending.bytes, pending.channels, pending.bits, pending.frequency, pending.frameCount);
+              buffer.pendingPcm = null;
+              return buffer.audio;
+            }
+            function flushPendingPlays() {
+              if (!state.pendingPlays || state.pendingPlays.size === 0) return;
+              const pending = Array.from(state.pendingPlays);
+              state.pendingPlays.clear();
+              for (var i = 0; i < pending.length; i++) {
+                const src = pending[i];
+                if (src && src.state === 0x1012) {
+                  playSourceNow(src, false);
+                }
+              }
+            }
+            function hookResume() {
+              if (state.resumeHooked || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+              state.resumeHooked = true;
+              const resume = function() {
+                state.userInteracted = true;
+                if (state.pendingPlays && state.pendingPlays.size > 0) {
+                  const ctx = ensureContext();
+                  if (ctx && ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+                    ctx.resume().then(function() {
+                      state.stats.contextState = ctx.state || 'running';
+                    }, function(ignored) {});
+                  }
+                  flushPendingPlays();
+                  return;
+                }
+                if (state.context && state.context.state === 'suspended' && typeof state.context.resume === 'function') {
+                  state.context.resume().then(function() {
+                    state.stats.contextState = state.context.state || 'running';
+                  }, function(ignored) {});
+                }
+              };
+              window.addEventListener('pointerdown', resume, {passive:true});
+              window.addEventListener('keydown', resume, {passive:true});
+              window.addEventListener('touchstart', resume, {passive:true});
+            }
             function ensureContext() {
               if (!AudioContextClass) return null;
               if (!state.context) {
@@ -323,21 +400,10 @@ public final class BrowserOpenAL {
                   return null;
                 }
               }
-              if (!state.resumeHooked) {
-                state.resumeHooked = true;
-                                const resume = function() {
-                  if (state.context && state.context.state === 'suspended') {
-                                        state.context.resume().then(function() {
-                      state.stats.contextState = state.context.state || 'running';
-                                        }, function(ignored) {});
-                  }
-                };
-                window.addEventListener('pointerdown', resume, {passive:true});
-                window.addEventListener('keydown', resume, {passive:true});
-                window.addEventListener('touchstart', resume, {passive:true});
-              }
+              hookResume();
               return state.context;
             }
+            hookResume();
             function freshSource() {
               return {
                 gain: 1,
@@ -531,6 +597,9 @@ public final class BrowserOpenAL {
             }
             function reconnectSource(source) {
               if (!source) return;
+              // Do not create the AudioContext or WebAudio nodes while a source is only being
+              // configured before playback; scheduleBuffer builds the graph with source.relative.
+              if (!source.gainNode && !source.panner && (!source.scheduled || source.scheduled.length === 0)) return;
               ensureSourceGraph(source);
               if (!source.relative && source.panner) applyPanner(source);
               if (!source.scheduled) return;
@@ -619,6 +688,7 @@ public final class BrowserOpenAL {
             function refreshState(source) {
               if (!source) return 0x1014;
               if (source.state !== 0x1012) return source.state || 0x1011;
+              if (state.pendingPlays && state.pendingPlays.has(source)) return 0x1012;
               if (source.looping) return 0x1012;
               const ctx = state.context;
               if (!ctx || !source.scheduled || source.scheduled.length === 0) {
@@ -643,17 +713,18 @@ public final class BrowserOpenAL {
             function scheduleBuffer(source, bufferId, startAt, loop, offsetSeconds) {
               const ctx = ensureContext();
               const buffer = state.buffers.get(bufferId|0);
-              if (!ctx || !buffer || !buffer.audio) return startAt;
+              const audio = materializeBuffer(ctx, buffer);
+              if (!ctx || !audio) return startAt;
               const node = ctx.createBufferSource();
               trackNodeCreated(node, 'buffer-source');
-              node.buffer = buffer.audio;
+              node.buffer = audio;
               node.loop = !!loop;
               if (!connectSourceNode(source, node)) {
                 disposeTrackedNode(node, true);
                 return startAt;
               }
               const when = Math.max(ctx.currentTime, Number(startAt) || ctx.currentTime);
-              const mediaDuration = Math.max(0.001, Number(buffer.audio.duration) || 0.001);
+              const mediaDuration = Math.max(0.001, Number(audio.duration) || 0.001);
               const pitch = Math.max(0.01, Number(source.pitch) || 1);
               let offset = Math.max(0, Number(offsetSeconds) || 0);
               if (loop) {
@@ -681,7 +752,43 @@ public final class BrowserOpenAL {
               }
               return when + duration;
             }
+            function playSourceNow(src, countPlay) {
+              state.ensureContext();
+              const wasPaused = src.state === 0x1013;
+              const resumeOffset = wasPaused ? Math.max(0, Number(src.resumeOffset) || 0) : 0;
+              const resumeQueueIndex = wasPaused
+                ? Math.max(0, Math.min(src.queue ? src.queue.length : 0,
+                    Number(src.resumeQueueIndex) || 0)) : 0;
+              state.stopNodes(src);
+              src.scheduled = [];
+              if (src.buffer) {
+                state.scheduleBuffer(src, src.buffer|0, 0, src.looping, resumeOffset);
+              } else if (src.queue && src.queue.length) {
+                var at = state.context ? state.context.currentTime : 0;
+                for (var processedIndex = 0; processedIndex < resumeQueueIndex; processedIndex++) {
+                  src.scheduled.push({bufferId: src.queue[processedIndex]|0, node: null,
+                    startTime: at, startOffset: 0, mediaDuration: 0,
+                    pitch: Math.max(0.01, Number(src.pitch) || 1), loop: false,
+                    endTime: at, queued: true, ended: true});
+                }
+                for (var queueIndex = resumeQueueIndex; queueIndex < src.queue.length; queueIndex++) {
+                  at = state.scheduleBuffer(src, src.queue[queueIndex]|0, at, false,
+                    queueIndex === resumeQueueIndex ? resumeOffset : 0);
+                }
+              }
+              src.resumeOffset = 0;
+              src.resumeQueueIndex = 0;
+              src.state = src.scheduled && src.scheduled.length ? 0x1012 : 0x1014;
+              if (countPlay !== false) state.stats.sourcePlays++;
+              state.setSourceActive(src, src.state === 0x1012);
+              if (state.context) state.stats.contextState = state.context.state || 'unknown';
+            }
             state.ensureContext = ensureContext;
+            state.canCreateContextNow = canCreateContextNow;
+            state.decodePcmToAudioBuffer = decodePcmToAudioBuffer;
+            state.materializeBuffer = materializeBuffer;
+            state.playSourceNow = playSourceNow;
+            state.flushPendingPlays = flushPendingPlays;
             state.setParam = setParam;
             state.finiteNumber = finiteNumber;
             state.setVector = setVector;
@@ -912,7 +1019,10 @@ public final class BrowserOpenAL {
             if (!state) return;
             source = source|0;
             const src = state.sources.get(source);
-            if (src) state.disposeSourceGraph(src);
+            if (src) {
+              if (state.pendingPlays) state.pendingPlays.delete(src);
+              state.disposeSourceGraph(src);
+            }
             state.sources.delete(source);
             state.stats.sources = state.sources.size;
             """)
@@ -1291,35 +1401,15 @@ public final class BrowserOpenAL {
             if (!state) return;
             const src = state.sources.get(source|0);
             if (!src) return;
-            state.ensureContext();
-            const wasPaused = src.state === 0x1013;
-            const resumeOffset = wasPaused ? Math.max(0, Number(src.resumeOffset) || 0) : 0;
-            const resumeQueueIndex = wasPaused
-              ? Math.max(0, Math.min(src.queue ? src.queue.length : 0,
-                  Number(src.resumeQueueIndex) || 0)) : 0;
-            state.stopNodes(src);
-            src.scheduled = [];
-            if (src.buffer) {
-              state.scheduleBuffer(src, src.buffer|0, 0, src.looping, resumeOffset);
-            } else if (src.queue && src.queue.length) {
-                            var at = state.context ? state.context.currentTime : 0;
-                            for (var processedIndex = 0; processedIndex < resumeQueueIndex; processedIndex++) {
-                              src.scheduled.push({bufferId: src.queue[processedIndex]|0, node: null,
-                                startTime: at, startOffset: 0, mediaDuration: 0,
-                                pitch: Math.max(0.01, Number(src.pitch) || 1), loop: false,
-                                endTime: at, queued: true, ended: true});
-                            }
-                            for (var queueIndex = resumeQueueIndex; queueIndex < src.queue.length; queueIndex++) {
-                                at = state.scheduleBuffer(src, src.queue[queueIndex]|0, at, false,
-                                  queueIndex === resumeQueueIndex ? resumeOffset : 0);
-              }
+            if (state.pendingPlays) state.pendingPlays.delete(src);
+            if (typeof state.canCreateContextNow === 'function' && !state.canCreateContextNow()) {
+              state.pendingPlays.add(src);
+              src.state = 0x1012;
+              state.stats.sourcePlays++;
+              state.setSourceActive(src, true);
+              return;
             }
-            src.resumeOffset = 0;
-            src.resumeQueueIndex = 0;
-            src.state = src.scheduled && src.scheduled.length ? 0x1012 : 0x1014;
-            state.stats.sourcePlays++;
-            state.setSourceActive(src, src.state === 0x1012);
-            if (state.context) state.stats.contextState = state.context.state || 'unknown';
+            state.playSourceNow(src, true);
             """)
     private static native void sourcePlayJs(int source);
 
@@ -1328,6 +1418,7 @@ public final class BrowserOpenAL {
             if (!state) return;
             const src = state.sources.get(source|0);
             if (!src) return;
+            if (state.pendingPlays) state.pendingPlays.delete(src);
             if (state.refreshState(src) !== 0x1012) return;
             state.capturePausePosition(src);
             state.stopNodes(src);
@@ -1340,6 +1431,7 @@ public final class BrowserOpenAL {
             if (!state) return;
             const src = state.sources.get(source|0);
             if (!src) return;
+            if (state.pendingPlays) state.pendingPlays.delete(src);
             state.stopNodes(src);
             src.resumeOffset = 0;
             src.resumeQueueIndex = 0;
@@ -1542,7 +1634,8 @@ public final class BrowserOpenAL {
     @JSBody(params = {"buffer", "format", "data", "frequency"}, script = """
             const state = window.__gaiusOpenAL;
             if (!state) return;
-            const ctx = state.ensureContext();
+            const ctx = state.context || (typeof state.canCreateContextNow === 'function' ? null
+              : (typeof state.ensureContext === 'function' ? state.ensureContext() : null));
             format = format|0;
             frequency = Math.max(1, frequency|0);
             const bytes = data ? new Uint8Array(data.buffer, data.byteOffset || 0, data.byteLength || 0) : new Uint8Array(0);
@@ -1551,25 +1644,38 @@ public final class BrowserOpenAL {
             const bytesPerSample = bits >> 3;
             const frameCount = Math.max(0, Math.floor(bytes.length / Math.max(1, channels * bytesPerSample)));
             var audio = null;
+            var pendingPcm = null;
             if (ctx && frameCount > 0) {
-              audio = ctx.createBuffer(channels, frameCount, frequency);
-              if (bits === 16) {
-                                const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-                                for (var channel = 0; channel < channels; channel++) {
-                                    var out = audio.getChannelData(channel);
-                                    for (var frame = 0; frame < frameCount; frame++) {
-                                        var offset = (frame * channels + channel) * 2;
-                    out[frame] = Math.max(-1, Math.min(1, view.getInt16(offset, true) / 32768));
-                  }
-                }
+              if (typeof state.decodePcmToAudioBuffer === 'function') {
+                audio = state.decodePcmToAudioBuffer(ctx, bytes, channels, bits, frequency, frameCount);
               } else {
-                                for (var channel = 0; channel < channels; channel++) {
-                                    var out = audio.getChannelData(channel);
-                                    for (var frame = 0; frame < frameCount; frame++) {
-                    out[frame] = ((bytes[frame * channels + channel] || 0) - 128) / 128;
+                audio = ctx.createBuffer(channels, frameCount, frequency);
+                if (bits === 16) {
+                  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+                  for (var channel = 0; channel < channels; channel++) {
+                    var out = audio.getChannelData(channel);
+                    for (var frame = 0; frame < frameCount; frame++) {
+                      var offset = (frame * channels + channel) * 2;
+                      out[frame] = Math.max(-1, Math.min(1, view.getInt16(offset, true) / 32768));
+                    }
+                  }
+                } else {
+                  for (var channel = 0; channel < channels; channel++) {
+                    var out = audio.getChannelData(channel);
+                    for (var frame = 0; frame < frameCount; frame++) {
+                      out[frame] = ((bytes[frame * channels + channel] || 0) - 128) / 128;
+                    }
                   }
                 }
               }
+            } else if (frameCount > 0) {
+              pendingPcm = {
+                bytes: bytes.slice(),
+                channels: channels,
+                bits: bits,
+                frequency: frequency,
+                frameCount: frameCount
+              };
             }
                         state.buffers.set(buffer|0, {
                             format: format,
@@ -1577,7 +1683,8 @@ public final class BrowserOpenAL {
                             size: bytes.length,
                             channels: channels,
                             bits: bits,
-                            audio: audio
+                            audio: audio,
+                            pendingPcm: pendingPcm
                         });
             state.stats.buffers = state.buffers.size;
             state.stats.bufferUploads++;
@@ -1595,7 +1702,8 @@ public final class BrowserOpenAL {
     @JSBody(params = {"buffer", "format", "address", "length", "frequency"}, script = """
             const state = window.__gaiusOpenAL;
             if (!state) return;
-            const ctx = state.ensureContext();
+            const ctx = state.context || (typeof state.canCreateContextNow === 'function' ? null
+              : (typeof state.ensureContext === 'function' ? state.ensureContext() : null));
             format = format|0;
             frequency = Math.max(1, frequency|0);
             const byteLength = Math.max(0, length | 0);
@@ -1610,25 +1718,38 @@ public final class BrowserOpenAL {
             const bytesPerSample = bits >> 3;
             const frameCount = Math.max(0, Math.floor(bytes.length / Math.max(1, channels * bytesPerSample)));
             var audio = null;
+            var pendingPcm = null;
             if (ctx && frameCount > 0) {
-              audio = ctx.createBuffer(channels, frameCount, frequency);
-              if (bits === 16) {
-                                const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-                                for (var channel = 0; channel < channels; channel++) {
-                                    var out = audio.getChannelData(channel);
-                                    for (var frame = 0; frame < frameCount; frame++) {
-                                        var offset = (frame * channels + channel) * 2;
-                    out[frame] = Math.max(-1, Math.min(1, view.getInt16(offset, true) / 32768));
-                  }
-                }
+              if (typeof state.decodePcmToAudioBuffer === 'function') {
+                audio = state.decodePcmToAudioBuffer(ctx, bytes, channels, bits, frequency, frameCount);
               } else {
-                                for (var channel = 0; channel < channels; channel++) {
-                                    var out = audio.getChannelData(channel);
-                                    for (var frame = 0; frame < frameCount; frame++) {
-                    out[frame] = ((bytes[frame * channels + channel] || 0) - 128) / 128;
+                audio = ctx.createBuffer(channels, frameCount, frequency);
+                if (bits === 16) {
+                  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+                  for (var channel = 0; channel < channels; channel++) {
+                    var out = audio.getChannelData(channel);
+                    for (var frame = 0; frame < frameCount; frame++) {
+                      var offset = (frame * channels + channel) * 2;
+                      out[frame] = Math.max(-1, Math.min(1, view.getInt16(offset, true) / 32768));
+                    }
+                  }
+                } else {
+                  for (var channel = 0; channel < channels; channel++) {
+                    var out = audio.getChannelData(channel);
+                    for (var frame = 0; frame < frameCount; frame++) {
+                      out[frame] = ((bytes[frame * channels + channel] || 0) - 128) / 128;
+                    }
                   }
                 }
               }
+            } else if (frameCount > 0) {
+              pendingPcm = {
+                bytes: bytes.slice(),
+                channels: channels,
+                bits: bits,
+                frequency: frequency,
+                frameCount: frameCount
+              };
             }
                         state.buffers.set(buffer|0, {
                             format: format,
@@ -1636,7 +1757,8 @@ public final class BrowserOpenAL {
                             size: bytes.length,
                             channels: channels,
                             bits: bits,
-                            audio: audio
+                            audio: audio,
+                            pendingPcm: pendingPcm
                         });
             state.stats.buffers = state.buffers.size;
             state.stats.bufferUploads++;

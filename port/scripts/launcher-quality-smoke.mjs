@@ -25,9 +25,13 @@ const ratioBlock = slice("    const rawDevicePixelRatio = ", "    window.__gaius
 
 function page({dpr = 2, search = "", quality = null, canvasWidth = 0, cssWidth = 1000} = {}) {
   const written = [];
+  let clientWidthReads = 0;
   const makeCanvas = (width) => ({
     width,
-    clientWidth: cssWidth,
+    get clientWidth() {
+      clientWidthReads++;
+      return cssWidth;
+    },
     style: {
       set imageRendering(value) {
         written.push(value);
@@ -37,6 +41,8 @@ function page({dpr = 2, search = "", quality = null, canvasWidth = 0, cssWidth =
   const canvas = makeCanvas(canvasWidth);
   const listeners = {};
   const observed = [];
+  const resizeObserved = [];
+  let resizeCallback = null;
   const window = {
     devicePixelRatio: dpr, innerWidth: cssWidth, innerHeight: 600,
     // The page defines urlParams and unsupportedBrowser before this block.
@@ -53,7 +59,18 @@ function page({dpr = 2, search = "", quality = null, canvasWidth = 0, cssWidth =
         observed.length = 0;
       }
     },
-    GaiusQuality: quality, Number, Math,
+    ResizeObserver: class {
+      constructor(callback) {
+        resizeCallback = callback;
+      }
+      observe(target) {
+        resizeObserved.push(target);
+      }
+      disconnect() {
+        resizeObserved.length = 0;
+      }
+    },
+    GaiusQuality: quality, Number, Math, Array,
     // The template defines this const at top level; the smoke runs a supported browser, so it is null.
     unsupportedBrowser: null,
   };
@@ -61,7 +78,9 @@ function page({dpr = 2, search = "", quality = null, canvasWidth = 0, cssWidth =
   vm.createContext(window);
   vm.runInContext(ratioBlock, window);
   const dispatch = (type, event) => (listeners[type] ?? []).forEach((listener) => listener(event));
-  return {window, canvas, written, makeCanvas, dispatch, observed};
+  const notifyResize = (target, width) => resizeCallback && resizeCallback([{target, contentRect: {width}}]);
+  return {window, canvas, written, makeCanvas, dispatch, observed, resizeObserved, notifyResize,
+    get clientWidthReads() { return clientWidthReads; }};
 }
 
 function quality(tierCap, {mode = "fixed", stats = {}} = {}) {
@@ -116,9 +135,16 @@ assert.deepEqual(current.written, [""]);
 const replacement = current.makeCanvas(1000);
 current.dispatch("gaius:canvas-replaced", {detail: {canvas: replacement, previous: current.canvas}});
 assert.deepEqual(current.observed, [replacement]);
+assert.deepEqual(current.resizeObserved, [replacement]);
 assert.deepEqual(current.written, ["", "pixelated"]);
 current.dispatch("gaius:canvas-replaced", {detail: {canvas: replacement}});
 assert.deepEqual(current.written, ["", "pixelated"], "the same canvas again changes nothing");
+// ResizeObserver width overrides innerWidth without touching clientWidth (no forced sync layout).
+current.notifyResize(replacement, 400);
+assert.deepEqual(current.written, ["", "pixelated", ""]);
+current.notifyResize(replacement, 1000);
+assert.deepEqual(current.written, ["", "pixelated", "", "pixelated"]);
+assert.equal(current.clientWidthReads, 0, "canvas sampling must not read clientWidth");
 
 assert.match(template, /function maybeDegradeResolutionForFps\(\)\s*\{\s*\/\/ Window framebuffer size is vanilla's input to auto GUI scale/);
 assert.doesNotMatch(template, /__gaiusMaxDpr\s*=\s*Math\.max\(minDpr/,
