@@ -1101,8 +1101,12 @@
       let canvas = document.getElementById("mc-canvas");
       if (!canvas || urlParams.get("gaiusPixelated") === "0") return;
       let applied = null;
+      let observedCssWidth = 0;
       const update = () => {
-        const cssWidth = canvas.clientWidth || window.innerWidth || 0;
+        // Avoid reading canvas.clientWidth (which forces synchronous layout during script parse).
+        // #mc-canvas is 100vw x 100vh before any layout change, and ResizeObserver supplies the
+        // exact laid-out CSS width without triggering reflow.
+        const cssWidth = observedCssWidth > 0 ? observedCssWidth : (window.innerWidth || 0);
         const devicePixels = cssWidth * (Number(window.devicePixelRatio) || 1.0);
         const wanted = canvas.width > 0 && devicePixels > 0 && canvas.width < devicePixels - 0.5
           ? "pixelated"
@@ -1114,8 +1118,27 @@
       };
       window.__gaiusUpdateCanvasSampling = update;
       const observer = typeof MutationObserver === "function" ? new MutationObserver(update) : null;
+      const resizeObserver = typeof ResizeObserver === "function"
+        ? new ResizeObserver((entries) => {
+          for (let i = entries.length - 1; i >= 0; i--) {
+            const entry = entries[i];
+            if (!entry || entry.target !== canvas) continue;
+            const box = entry.contentBoxSize;
+            const inlineSize = box
+              ? (Array.isArray(box) ? (box[0] && box[0].inlineSize) : box.inlineSize)
+              : 0;
+            const width = Number(inlineSize) || (entry.contentRect ? Number(entry.contentRect.width) : 0) || 0;
+            if (width > 0) {
+              observedCssWidth = width;
+              break;
+            }
+          }
+          update();
+        })
+        : null;
       const observe = () => {
         if (observer) observer.observe(canvas, {attributes: true, attributeFilter: ["width", "height", "style"]});
+        if (resizeObserver) resizeObserver.observe(canvas);
       };
       observe();
       // A WebGPU/WebGL fallback replaces the game canvas (window.__gaiusCanvasHost): follow it.
@@ -1123,12 +1146,17 @@
         const next = event && event.detail ? event.detail.canvas : null;
         if (!next || next === canvas) return;
         if (observer) observer.disconnect();
+        if (resizeObserver) resizeObserver.disconnect();
         canvas = next;
         applied = null;
+        observedCssWidth = 0;
         observe();
         update();
       });
-      window.addEventListener("resize", update);
+      window.addEventListener("resize", () => {
+        observedCssWidth = 0;
+        update();
+      });
       update();
     })();
     window.__gaiusMaxSingleBufferShadowBytes = Math.max(

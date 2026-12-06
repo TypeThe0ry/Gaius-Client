@@ -147,75 +147,62 @@
     const width = 640;
     const height = 360;
     const faceSize = 128;
-    const images = faces.map(source => {
-      const image = new Image();
-      image.decoding = "async";
-      image.src = source;
-      return image;
-    });
-    let loaded = 0;
+    // At this fixed FOV, |u| < 0.74 and |v| < 0.42, so -Z wins for every pixel.
+    const image = new Image();
+    image.decoding = "async";
     const paint = () => {
-      if (loaded !== images.length) return;
-      const facePixels = [];
-      for (const image of images) {
-        const face = doc.createElement("canvas");
-        face.width = faceSize;
-        face.height = faceSize;
-        const faceContext = face.getContext("2d", {willReadFrequently: true});
-        faceContext.drawImage(image, 0, 0, faceSize, faceSize);
-        facePixels.push(faceContext.getImageData(0, 0, faceSize, faceSize).data);
-      }
+      const face = doc.createElement("canvas");
+      face.width = faceSize;
+      face.height = faceSize;
+      const faceContext = face.getContext("2d", {willReadFrequently: true});
+      faceContext.drawImage(image, 0, 0, faceSize, faceSize);
+      const pixels = faceContext.getImageData(0, 0, faceSize, faceSize).data;
       canvas.width = width;
       canvas.height = height;
       const context = canvas.getContext("2d");
       const output = context.createImageData(width, height);
       const field = Math.tan(Math.PI / 8);
       const aspect = width / height;
-      for (let y = 0; y < height; y++) {
-        const v = (1 - 2 * (y + 0.5) / height) * field;
-        for (let x = 0; x < width; x++) {
-          const u = (2 * (x + 0.5) / width - 1) * aspect * field;
-          const length = Math.hypot(u, v, 1);
-          const dx = u / length;
-          const dy = v / length;
-          const dz = -1 / length;
-          const ax = Math.abs(dx), ay = Math.abs(dy), az = Math.abs(dz);
-          let face = 0, sc = 0, tc = 0, major = ax;
-          if (ay > major) major = ay;
-          if (az > major) major = az;
-          if (major === ax) {
-            face = dx > 0 ? 0 : 1;
-            sc = dx > 0 ? -dz : dz;
-            tc = -dy;
-          } else if (major === ay) {
-            face = dy > 0 ? 2 : 3;
-            sc = dx;
-            tc = dy > 0 ? dz : -dz;
-          } else {
-            face = dz > 0 ? 4 : 5;
-            sc = dz > 0 ? dx : -dx;
-            tc = -dy;
+      const sample = (value) => Math.max(0, Math.min(faceSize - 1,
+        Math.floor((value * 0.5 + 0.5) * faceSize)));
+      const columns = Array.from({length: width}, (_, x) =>
+        (2 * (x + 0.5) / width - 1) * aspect * field);
+      const renderRows = (from, to) => {
+        for (let y = from; y < to; y++) {
+          const v = (1 - 2 * (y + 0.5) / height) * field;
+          for (let x = 0; x < width; x++) {
+            const u = columns[x];
+            // Keep the original normalized coordinates, including rounding at texel edges.
+            const length = Math.hypot(u, v, 1);
+            const sx = sample(-(u / length));
+            const sy = sample(-(v / length));
+            const source = (sy * faceSize + sx) * 4;
+            const target = (y * width + x) * 4;
+            output.data[target] = pixels[source];
+            output.data[target + 1] = pixels[source + 1];
+            output.data[target + 2] = pixels[source + 2];
+            output.data[target + 3] = 255;
           }
-          const sx = Math.max(0, Math.min(faceSize - 1, Math.floor((sc * 0.5 + 0.5) * faceSize)));
-          const sy = Math.max(0, Math.min(faceSize - 1, Math.floor((tc * 0.5 + 0.5) * faceSize)));
-          const source = (sy * faceSize + sx) * 4;
-          const target = (y * width + x) * 4;
-          output.data[target] = facePixels[face][source];
-          output.data[target + 1] = facePixels[face][source + 1];
-          output.data[target + 2] = facePixels[face][source + 2];
-          output.data[target + 3] = 255;
         }
-      }
-      context.putImageData(output, 0, 0);
-      canvas.hidden = false;
-      canvas.dataset.ready = "1";
+      };
+      const ROWS_PER_SLICE = 24;
+      const later = window.scheduler && typeof window.scheduler.postTask === "function"
+        ? (task) => window.scheduler.postTask(task, {priority: "background"})
+        : (task) => setTimeout(task, 0);
+      const slice = (from) => {
+        renderRows(from, Math.min(height, from + ROWS_PER_SLICE));
+        if (from + ROWS_PER_SLICE < height) {
+          later(() => slice(from + ROWS_PER_SLICE));
+          return;
+        }
+        context.putImageData(output, 0, 0);
+        canvas.hidden = false;
+        canvas.dataset.ready = "1";
+      };
+      slice(0);
     };
-    for (const image of images) {
-      const ready = () => { loaded++; paint(); };
-      image.addEventListener("load", ready, {once: true});
-      image.addEventListener("error", () => {}, {once: true});
-      if (image.complete && image.naturalWidth > 0) ready();
-    }
+    image.addEventListener("load", paint, {once: true});
+    image.src = faces[5];
   }
 
   // The flat blocky wordmark, 4 canvas pixels per cell (CSS scales it, pixelated).
@@ -236,16 +223,19 @@
     canvas.height = 7 * cell;
     const ctx = canvas.getContext("2d");
     ctx.fillStyle = "#ffffff";
+    // Combine each run of white cells into a rectangle, then fill once.
+    ctx.beginPath();
     let ox = 0;
     for (const ch of word) {
       const rows = LOGO[ch];
       for (let r = 0; r < rows.length; r++) {
-        for (let c = 0; c < rows[r].length; c++) {
-          if (rows[r][c] === "#") ctx.fillRect((ox + c) * cell, r * cell, cell, cell);
+        for (const run of rows[r].matchAll(/#+/g)) {
+          ctx.rect((ox + run.index) * cell, r * cell, run[0].length * cell, cell);
         }
       }
       ox += rows[0].length + 1;
     }
+    ctx.fill();
   }
 
   const SHADOW = "#3f3f3f";

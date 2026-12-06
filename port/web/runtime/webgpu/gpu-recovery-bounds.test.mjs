@@ -24,7 +24,8 @@ async function fixture({deferRecovery = false, deferDevice = false, deferValidat
         onSubmittedWorkDone: () => Promise.resolve()},
       createBuffer: descriptor => {
         if (failRebuild && devices.length > 1) throw new Error("injected rebuild failure");
-        return {descriptor, destroy() {}};
+        const backing = new ArrayBuffer(descriptor.size || 0);
+        return {descriptor, getMappedRange: () => backing, unmap() {}, mapAsync: () => Promise.resolve(), destroy() {}};
       },
       createTexture: descriptor => ({descriptor, createView: () => ({}), destroy() {}}),
       createCommandEncoder: () => ({copyBufferToTexture(...args) { device.copies.push(args); }, finish: () => ({})}),
@@ -235,5 +236,51 @@ test("failed validation recovery releases both devices", async () => {
     assert.equal(devices.length, 2);
     assert.ok(devices.every(device => device.destroyed));
     assert.equal(gpu.device, null);
+  } finally { gpu.terminate("test complete"); }
+});
+
+test("gaius transient buffers skip shadow copies and still recover empty", async () => {
+  const {gpu, devices} = await fixture();
+  try {
+    const transient = gpu.createBuffer(64, 0x0c, "gaius transient");
+    gpu.writeBuffer(transient, 0, new Uint8Array(64).fill(0x5a));
+    gpu.loseDevice();
+    await Promise.resolve();
+    assert.equal(await gpu.whenRecovered(), true, gpu.failure);
+    assert.equal(devices[1].uploads.length, 0, "transient buffer must not replay stale frame data");
+  } finally { gpu.terminate("test complete"); }
+});
+
+test("narrow-row copyBufferToTexture batches into one aligned copy with exact pixels and recovery", async () => {
+  const {gpu, devices} = await fixture();
+  try {
+    gpu.ringConfigure(4096, 4096, 8192);
+    const width = 4, height = 3, bpp = 4, rowBytes = width * bpp; // 16 bytes/row (< 256)
+    const bytes = Uint8Array.from({length: rowBytes * height}, (_, i) => (i * 17 + 3) & 255);
+    const buffer = gpu.createBuffer(bytes.length, 0x0c, "narrow sprite");
+    gpu.writeBuffer(buffer, 0, bytes);
+    const texture = gpu.createTexture(width, height, 1, 1, "rgba8unorm", 0x06, "narrow target");
+    gpu.copyBufferToTexture(buffer, 0, rowBytes, height, texture, 0, 0, 0, 0, width, height);
+    assert.equal(devices[0].copies.length, 1, "narrow-row copy must batch into a single command");
+    assert.equal(gpu.stats.textureCopyBatched, 1);
+    assert.equal(gpu.stats.textureCopyRows, 0);
+    const [layout, dest, extent] = devices[0].copies[0];
+    assert.equal(layout.bytesPerRow, 256);
+    assert.equal(layout.rowsPerImage, height);
+    assert.deepEqual({...extent}, {width, height, depthOrArrayLayers: 1});
+    // Check staging buffer bytes for every row
+    const stagedView = new Uint8Array(layout.buffer.getMappedRange());
+    for (let r = 0; r < height; r++) {
+      assert.deepEqual(
+        Array.from(stagedView.subarray(layout.offset + r * 256, layout.offset + r * 256 + rowBytes)),
+        Array.from(bytes.subarray(r * rowBytes, r * rowBytes + rowBytes)),
+        `staged row ${r} must be byte-exact`);
+    }
+    // Check device-loss recovery replay is also byte-exact
+    gpu.loseDevice();
+    await Promise.resolve();
+    assert.equal(await gpu.whenRecovered(), true, gpu.failure);
+    assert.equal(devices[1].uploads.length, 1);
+    assert.deepEqual(Array.from(devices[1].uploads[0].data), Array.from(bytes));
   } finally { gpu.terminate("test complete"); }
 });
