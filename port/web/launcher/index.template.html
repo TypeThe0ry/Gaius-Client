@@ -5066,6 +5066,11 @@
       if (refreshFailed) throw refreshFailed.reason;
     }
 
+    window.__gaiusPrepareGpuRecoveryReload = async () => {
+      await stopGaiusRuntimeForLeaseLoss("Preparing to recover the graphics device...");
+      finishGaiusPagehideTeardown();
+    };
+
     function finishGaiusPagehideTeardown() {
       if (window.__gaiusQuitInteractive) return;
       if (typeof window.__gaiusFsClose !== "function") return;

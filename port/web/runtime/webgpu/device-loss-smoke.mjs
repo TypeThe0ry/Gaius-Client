@@ -25,8 +25,8 @@ const context = {
     getElementById(id) { return prompt && prompt.id === id ? prompt : null; },
     exitPointerLock() {}
   },
-  location: {href: "https://example.test/", reload() {}},
-  URL, setTimeout, clearTimeout, Promise, Set, WeakMap, Map, Uint8Array, Int32Array, Math, Date,
+  location: {href: "https://example.test/", search: "", reload() {}},
+  URL, URLSearchParams, setTimeout, clearTimeout, Promise, Set, WeakMap, Map, Uint8Array, Int32Array, Math, Date,
   performance: {now: () => Date.now()}
 };
 
@@ -91,6 +91,8 @@ vm.runInContext(source, context, {filename: "gpu-glue.js"});
 const gpu = context.GaiusWebGpu;
 
 assert.equal(await gpu.init(canvas), true, "initial device should initialise");
+assert.equal(gpu.stats.memoryConfig.gaiusGpuShadowMiB, 384, "default GPU recovery shadow cap must be 384 MiB");
+assert.equal(gpu.stats.memoryConfig.gaiusAutoRecover, true, "default auto-recovery must be enabled");
 gpu.ringConfigure(256, 256, 1024);
 assert.equal(gpu.configureSurface(320, 200), true);
 gpu.pipelineMode = "eager";

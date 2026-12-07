@@ -43,7 +43,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -190,18 +189,11 @@ def stage(dist: Path, kernels: Path | None, wasm: bool | None = None,
     if shader2:
         # Shader-pack builds: MRT/shadow hooks in the staged WebGPU glue and quality runtime.
         subprocess.run(["node", str(shader2_patcher), str(dist)], check=True)
-    if wasm and profile == "26.3" and os.environ.get("GAIUS_TINTDROP") == "1":
-        target = dist / "runtime/webgpu/gpu-glue.js"
-        source = WEB / "runtime/webgpu/gpu-glue-tintdrop.js"
-        with tempfile.TemporaryDirectory(dir=dist) as temp_directory:
-            variant = Path(temp_directory) / source.name
-            copy(source, variant)
-            if shader2:
-                subprocess.run(["node", str(shader2_patcher), str(dist), str(variant)], check=True)
-            target.write_bytes(
-                b'if (new URL(globalThis.location.href).searchParams.get("gaiusTintDrop") === "1") {\n'
-                + variant.read_bytes() + b"\n} else {\n" + target.read_bytes() + b"\n}\n"
-            )
+    if wasm and profile == "26.3" and os.environ.get("GAIUS_TINTDROP") == "0":
+        # Default builds keep the unified glue verbatim. Explicit opt-out is a build-time cap.
+        for name in ("gaius-boot.js", "runtime/webgpu/gpu-glue.js"):
+            target = dist / name
+            target.write_bytes(b"globalThis.__gaiusTintDropBuildDisabled = true;\n" + target.read_bytes())
     manifest_path = dist / "kernels" / "kernels.json"
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

@@ -11,6 +11,7 @@ import static dev.gaius.tools.patches.support.ClientPatchSupport.replaceLocalSer
 import static dev.gaius.tools.patches.support.ClientPatchSupport.write;
 import static dev.gaius.tools.patches.support.ClientPatchSupport.writeComputeFrames;
 
+import dev.gaius.tools.ModernSymbols;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -433,6 +434,11 @@ public final class UiPatches {
         if (current) removeTitleScreenIconButtons(node);
         // The legacy source set excludes the modern profile editor.
         if (current) addTitleScreenProfileHooks(node);
+        if (ModernSymbols.cached(jar).renderpearl()) {
+            MethodNode init = find(node, "init", "()V");
+            init.instructions.insert(new MethodInsnNode(Opcodes.INVOKESTATIC,
+                    "dev/gaius/browser/BrowserWorldRecovery", "register", "()V", false));
+        }
         verifyTitleScreenMenuWidgets(node, current);
         write(node, output);
     }

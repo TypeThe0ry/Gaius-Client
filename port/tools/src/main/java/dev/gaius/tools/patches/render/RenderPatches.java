@@ -897,8 +897,7 @@ public final class RenderPatches {
      * DynamicGpuData and DynamicUniformStorage(String;II) became
      * DynamicGpuDataStorageMapped(String;III) (label, block size, usage, capacity). The
      * constructor builds only the transforms UBO and the once-per-frame terrain transform UBO;
-     * the chunk-sections UBO is created lazily in writeChunkSections. Both hot UBOs get the same
-     * 32767-entry browser slab as on 26.2; each storage is identified by its ldc label, and the
+     * the chunk-sections UBO is created lazily in writeChunkSections. Hot WebGPU pools use a smaller initial capacity and retain their native growth path; each storage is identified by its ldc label, and the
      * terrain transform and MDI instanced storages stay vanilla. On the WebAssembly GC build the
      * slab is the default of a run-time choice ({@code ?gaiusUboCap=}, see
      * {@link #replaceDynamicGpuDataCapacity}).
@@ -917,8 +916,8 @@ public final class RenderPatches {
         MethodNode writeChunkSections = find(node, "writeChunkSections",
                 "([L" + owner + "$ChunkSectionInfo;)"
                         + "[Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;");
-        raiseDynamicGpuDataCapacity(constructor, "Dynamic Transforms UBO", 2, "Terrain UBO");
-        raiseDynamicGpuDataCapacity(writeChunkSections, "Chunk Sections UBO", 1, null);
+        raiseDynamicGpuDataCapacity(constructor, "Dynamic Transforms UBO", 2, "Terrain UBO", 256);
+        raiseDynamicGpuDataCapacity(writeChunkSections, "Chunk Sections UBO", 1, null, 1024);
         // The two renderpearl terrain paths are lazy storages.  Leaving them at the vanilla
         // capacities (2 for both instanced section uniforms and indirect commands) makes the
         // first terrain burst repeatedly allocate and copy the whole GPU buffer on the render
@@ -928,14 +927,15 @@ public final class RenderPatches {
                 "(Ljava/util/List;)Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;");
         raiseDynamicGpuDataLazyCapacity(writeChunkSectionsInstanced,
                 "Chunk Sections Instanced", "net/minecraft/client/renderer/DynamicGpuDataStorageNonMapped",
-                2, 32767);
+                2, BuildTarget.wasmGc() ? 2048 : 32767);
         MethodNode writeChunkSectionCommands = find(node, "writeChunkSectionCommands",
                 "(Ljava/util/List;)[Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;");
         raiseDynamicGpuDataLazyCapacity(writeChunkSectionCommands,
                 "Chunk Sections Command Buffer", "net/minecraft/client/renderer/DynamicGpuDataStorageMapped",
                 2, 32767);
         writeComputeFrames(node, output);
-        System.out.println("Raised 26.3 DynamicGpuData terrain storage capacities");
+        if (BuildTarget.wasmGc()) BrowserGpuPoolPatches.patchUniforms(jar, output.getParent());
+        System.out.println("Configured 26.3 DynamicGpuData terrain storage capacities");
     }
 
     /**
@@ -945,7 +945,7 @@ public final class RenderPatches {
      * one allowed.
      */
     private static void raiseDynamicGpuDataCapacity(MethodNode method, String label,
-            int expectedStorages, String untouchedLabel) {
+            int expectedStorages, String untouchedLabel, int initialCapacity) {
         String storage = "net/minecraft/client/renderer/DynamicGpuDataStorageMapped";
         int storages = 0;
         int raised = 0;
@@ -977,7 +977,7 @@ public final class RenderPatches {
                     throw new IllegalStateException(label
                             + " initial capacity instruction was not iconst_2");
                 }
-                replaceDynamicGpuDataCapacity(method, capacity, label, 32767);
+                replaceDynamicGpuDataCapacity(method, capacity, label, BuildTarget.wasmGc() ? initialCapacity : 32767);
                 raised++;
             } else if (!storageLabel.equals(untouchedLabel)) {
                 throw new IllegalStateException(method.name
@@ -1066,6 +1066,11 @@ public final class RenderPatches {
             choose.add(new IntInsnNode(Opcodes.SIPUSH, vanillaCapacity));
         }
         choose.add(new IntInsnNode(Opcodes.SIPUSH, browserCapacity));
+        // Only the three 26.3 demand-sized pools use a smaller browser default.
+        if (browserCapacity < 32767) {
+            choose.add(new MethodInsnNode(Opcodes.INVOKESTATIC,
+                    "dev/gaius/browser/render/BrowserGpuPoolPolicy", "browserUniformCapacity", "(I)I", false));
+        }
         choose.add(new MethodInsnNode(Opcodes.INVOKESTATIC,
                 "dev/gaius/browser/quality/BrowserGpuDataCapacity", "capacity",
                 "(Ljava/lang/String;II)I", false));
@@ -1362,6 +1367,17 @@ public final class RenderPatches {
                 Opcodes.GETFIELD, owner, cacheField, helperDescriptor));
         beforeAcquire.add(new MethodInsnNode(
                 Opcodes.INVOKEVIRTUAL, helper, "beforeAcquire", "()V", false));
+        if (recycleAtEndFrame && BuildTarget.wasmGc()) {
+            InsnList quantum = new InsnList();
+            quantum.add(new VarInsnNode(Opcodes.ALOAD, 0));
+            quantum.add(new FieldInsnNode(Opcodes.GETFIELD, owner, "usage", "I"));
+            quantum.add(new VarInsnNode(Opcodes.ILOAD, 2));
+            quantum.add(new LdcInsnNode(262144));
+            quantum.add(new MethodInsnNode(Opcodes.INVOKESTATIC,
+                    "dev/gaius/browser/render/BrowserGpuPoolPolicy", "stagedQuantum", "(III)I", false));
+            acquire.instructions.insertBefore(roundIncrement, quantum);
+            acquire.instructions.remove(roundIncrement);
+        }
         acquire.instructions.insertBefore(acquireStart, beforeAcquire);
 
         InsnList afterRecycleSweep = new InsnList();
@@ -5559,6 +5575,9 @@ public final class RenderPatches {
         }
         patchCurrentUberGpuBufferUploadBudget(node);
         patchUberGpuBufferBrowserLifecycle(node);
+        if (BuildTarget.wasmGc() && ModernSymbols.cached(jar).renderpearl()) {
+            BrowserGpuPoolPatches.patchVertexHeap(node, uploadDescriptor);
+        }
         MethodNode addAllocation = find(
                 node,
                 "addAllocation",

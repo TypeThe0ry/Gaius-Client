@@ -305,6 +305,23 @@
     }
   })();
 
+  // Shared policy for the portable launcher, WebGPU glue and Java client.
+  const autoRecover = params.get("gaiusAutoRecover") !== "0";
+  const shadow = params.get("gaiusGpuShadowMiB");
+  const shadowMiB = shadow === null || shadow.trim() === "" ? NaN : Number(shadow);
+  const legacyShadow = params.get("gpuRecoveryShadow");
+  const memoryConfig = Object.freeze({
+    gaiusTintDrop: global.__gaiusTintDropBuildDisabled !== true && params.get("gaiusTintDrop") !== "0",
+    gaiusPoolGrow: params.get("gaiusPoolGrow") !== "0",
+    gaiusAutoRecover: autoRecover,
+    gaiusRecoverMode: params.get("gaiusRecoverMode") === "replay" ? "replay" : "reload",
+    gaiusGpuShadowMiB: legacyShadow === "0" || legacyShadow === "off" ? 0
+      : Number.isFinite(shadowMiB) && shadowMiB >= 0 && shadowMiB <= 384
+      ? Math.floor(shadowMiB) : 384,
+  });
+  global.__gaiusMemoryConfig = memoryConfig;
+  global.console?.info?.("[Gaius memory] " + JSON.stringify(memoryConfig));
+
   // RD32 diagnostics are entirely opt-in. No frame callback, observer, timer, or
   // sampling machinery is created on the normal path.
   if ((params.get("rd32trace") === "1" || params.get("rd32snapcheck") === "1")
@@ -3458,6 +3475,187 @@
       ? Math.min(requested, 60000) : 0;
   }
 
+  // Keep the navigation intent one-shot and the retry budget independent of its success.
+  const recoverPendingKey = "gaius.gpuRecovery.pending";
+  const recoverHistoryKey = "gaius.gpuRecovery.attempts";
+  const recoverWindowMs = 5 * 60 * 1000;
+  const recoverSaveMs = 8000;
+  let recoveringWorld = false;
+  let recoverNotice = null;
+
+  function showRecoverNotice() {
+    if (recoverNotice || !global.document.body) return;
+    recoverNotice = global.document.createElement("div");
+    recoverNotice.id = "gaius-gpu-recovering";
+    recoverNotice.setAttribute("role", "status");
+    recoverNotice.textContent = "正在恢复渲染设备…";
+    recoverNotice.style.cssText = "position:fixed;top:12px;left:50%;transform:translateX(-50%);"
+      + "z-index:2147482999;padding:6px 12px;background:#171717;color:white;pointer-events:none";
+    global.document.body.appendChild(recoverNotice);
+  }
+
+  function clearRecoverNotice() {
+    if (recoverNotice) recoverNotice.remove();
+    recoverNotice = null;
+  }
+
+  function activeRecoveryWorker() {
+    const workers = global.__gaiusSingleplayerWorkers;
+    if (!workers || !global.__gaiusMinecraftState?.level) return null;
+    const active = Array.from(workers.values()).filter(worker => worker.__gaiusWorldId &&
+      worker.__gaiusServerReady && worker.__gaiusClientAttached && !worker.__gaiusTerminal &&
+      !worker.__gaiusStopped && !worker.__gaiusStopRequested);
+    return active.length === 1 ? active[0] : null;
+  }
+
+  function saveRecoveryWorld(worker, worldId, requestId) {
+    return new Promise((resolve, reject) => {
+      let complete = false;
+      let flushed = false;
+      const timeout = global.setTimeout(() => finish(new Error("Recovery save timed out (8 s)")), recoverSaveMs);
+      function finish(error) {
+        global.clearTimeout(timeout);
+        worker.removeEventListener("message", onMessage);
+        worker.removeEventListener("error", onError);
+        if (error) reject(error);
+        else resolve();
+      }
+      function onError() { finish(new Error("Integrated server worker failed during recovery save")); }
+      function onMessage(event) {
+        const data = event.data;
+        if (!data || data.requestId !== requestId) return;
+        if (["save-all-error", "save-all-failed", "storage-flush-error"].includes(data.type)) {
+          finish(new Error(data.type + ": " + data.detail));
+          return;
+        }
+        if (data.detail !== worldId) return;
+        if (data.type === "save-all-complete") complete = true;
+        if (data.type === "storage-flush-ack") flushed = true;
+        if (complete && flushed) finish();
+      }
+      worker.addEventListener("message", onMessage);
+      worker.addEventListener("error", onError);
+      try { worker.postMessage({type: "save-all", reason: "gpu-recovery", requestId}); }
+      catch (error) { finish(error); }
+    });
+  }
+
+  if (autoRecover) global.__gaiusCanAutoRecover = () => activeRecoveryWorker() !== null;
+
+  if (autoRecover) global.__gaiusAutoRecover = async function (reason) {
+    if (recoveringWorld) throw new Error("A world re-open is already in progress");
+    const worker = activeRecoveryWorker();
+    if (!worker) throw new Error("Automatic recovery requires an active singleplayer world");
+    const worldId = worker.__gaiusWorldId;
+    const now = Date.now();
+    const storage = global.sessionStorage;
+    const history = JSON.parse(storage.getItem(recoverHistoryKey) || "[]");
+    const recent = Array.isArray(history) ? history.filter(ts => Number.isFinite(ts) &&
+      ts <= now && now - ts < recoverWindowMs) : [];
+    if (recent.length >= 2) {
+      record("gpu-recovery-rate-limited", worldId);
+      throw new Error("Automatic recovery limit reached (two attempts in five minutes)");
+    }
+    recoveringWorld = true;
+    showRecoverNotice();
+    try {
+      recent.push(now);
+      storage.setItem(recoverHistoryKey, JSON.stringify(recent));
+      record("gpu-recovery-save-start", worldId);
+      await saveRecoveryWorld(worker, worldId, "gpu-recovery:" + now);
+      record("gpu-recovery-save-flushed", worldId);
+      if (activeRecoveryWorker() !== worker) throw new Error("Active world changed during recovery save");
+      if (typeof global.__gaiusPrepareGpuRecoveryReload !== "function") {
+        throw new Error("Recovery shutdown is unavailable");
+      }
+      // Finish the existing runtime lease's storage handoff while this document is live.
+      // Browser unload can freeze the page before the Worker reports storage-closed.
+      await global.__gaiusPrepareGpuRecoveryReload();
+      record("gpu-recovery-storage-closed", worldId);
+      storage.setItem(recoverPendingKey, JSON.stringify({worldId, ts: now, attempts: recent.length, reason}));
+      global.location.reload();
+      return true;
+    } catch (error) {
+      recoveringWorld = false;
+      clearRecoverNotice();
+      try { storage.removeItem(recoverPendingKey); } catch (_) {}
+      record("gpu-recovery-failed", String(error));
+      throw error;
+    }
+  };
+
+  function resumeGpuRecovery() {
+    let pending;
+    try {
+      const storage = global.sessionStorage;
+      const value = storage.getItem(recoverPendingKey);
+      if (!value) return;
+      // A manual reload or crash during open must never trigger another automatic open.
+      storage.removeItem(recoverPendingKey);
+      pending = JSON.parse(value);
+    } catch (_) { return; }
+    if (!pending || typeof pending.worldId !== "string" || !Number.isFinite(pending.ts) ||
+        Date.now() - pending.ts >= recoverWindowMs) return;
+    recoveringWorld = true;
+    global.__gaiusAutoRecoverPending = true;
+    const deadline = Date.now() + 90000;
+    let opening = false;
+    let firstWorldPresent = null;
+    function finish(error) {
+      if (!global.__gaiusAutoRecoverPending) return;
+      global.clearInterval(timer);
+      clearRecoverNotice();
+      delete global.__gaiusAutoRecoverPending;
+      delete global.__gaiusOpenWorld;
+      recoveringWorld = false;
+      if (error) {
+        record("gpu-recovery-failed", String(error));
+        if (typeof global.GaiusWebGpu?.showLostPrompt === "function") {
+          global.GaiusWebGpu.showLostPrompt(pending.reason + " (" + error + ")");
+        } else {
+          // A graphics bootstrap failure may prevent gpu-glue itself from loading.
+          const fallback = global.document.createElement("button");
+          fallback.id = "gaius-gpu-lost";
+          fallback.textContent = "The graphics device was lost. Reload the page to continue.";
+          fallback.style.cssText = "position:fixed;inset:12px auto auto 12px;z-index:2147483000";
+          fallback.addEventListener("click", () => global.location.reload());
+          global.document.body.appendChild(fallback);
+        }
+      } else {
+        record("gpu-recovery-reopened", JSON.stringify({worldId: pending.worldId, ms: Date.now() - pending.ts}));
+      }
+    }
+    const timer = global.setInterval(() => {
+      showRecoverNotice();
+      const state = global.__gaiusMinecraftState;
+      if (Date.now() >= deadline) return finish("Recovery timed out while reopening the save");
+      if (global.GaiusWebGpu?.status === -1) return finish("The new graphics device failed");
+      if (opening) {
+        const presents = global.GaiusWebGpu?.stats?.presents;
+        if (!state?.level || !state.player || !(state.loadedChunkCount > 0) ||
+            state.screen || state.overlay || state.noRender || !Number.isFinite(presents) ||
+            activeRecoveryWorker()?.__gaiusWorldId !== pending.worldId) {
+          firstWorldPresent = null;
+          return;
+        }
+        // Vanilla can close the loading screen before the player and terrain are ready.
+        // Keep the notice up until a frame is presented with a loaded world.
+        if (firstWorldPresent === null) firstWorldPresent = presents;
+        else if (presents > firstWorldPresent) finish();
+        return;
+      }
+      const screen = state?.screen || "";
+      if (state?.running !== true || state.overlay ||
+          !(screen === "TitleScreen" || screen.endsWith(".TitleScreen"))) return;
+      if (typeof global.__gaiusOpenWorld !== "function") return finish("World open bridge is unavailable");
+      opening = true;
+      record("gpu-recovery-opening-world", pending.worldId);
+      try { global.__gaiusOpenWorld(pending.worldId, finish); }
+      catch (error) { finish(error); }
+    }, 100);
+  }
+  if (autoRecover) resumeGpuRecovery();
+
   function watchTitleScreen() {
     const timer = global.setInterval(() => {
       const state = global.__gaiusMinecraftState;
@@ -3486,11 +3684,13 @@
       else global.setTimeout(runIdleWork, 0);
     }, 250);
   }
-  // A memory-rich site can overlap runtime-only server instantiation with the client boot.
-  // The existing prewarm handshake runs no Java before world selection; its Worker is adopted
-  // by the normal start path. Keep small devices, constrained links and file payloads deferred.
-  if (site && serverWasm && Number(nav.deviceMemory) >= 8 && Number(nav.hardwareConcurrency) >= 4
-      && params.get("gaiusBootServer") !== "0") {
+  // On memory-rich devices, begin the existing server prewarm during client boot.
+  // A portable recovery already has singleplayer intent, so it needn't wait for title idle.
+  const warmRecoveryServer = global.__gaiusAutoRecoverPending === true && isPortable() &&
+    !global.__gaiusMemoryTier?.lowMemory;
+  if ((site || warmRecoveryServer) && serverWasm &&
+      Number(nav.deviceMemory) >= 8 && Number(nav.hardwareConcurrency) >= 4 &&
+      params.get("gaiusBootServer") !== "0") {
     applyAssetUrls();
     Promise.resolve().then(() => createIdleSingleplayerWorker()).then((started) => {
       if (started) record("singleplayer-worker-boot-prewarm", "runtime");
