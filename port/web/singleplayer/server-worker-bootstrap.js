@@ -154,9 +154,11 @@ let stopping = false;
 // stop halt that thread before the queued save has run; that loses the last
 // block edit on a fast document reload.
 let saveAllInFlight = false;
+let serverListenerReady = false;
+let recoverySaveId = null;
+let queuedRecoverySaveId = null;
 let stopAfterSaveAll = false;
 let saveAllStopTimer;
-let saveAllRequestTimer;
 let runtimeLeaseSaveChannel;
 let runtimeLeaseSaveId = "";
 let runtimeLeaseSaveWorkerId = "";
@@ -319,15 +321,34 @@ const serverHeapGuard = (() => {
 const gaiusPostMessage = root.postMessage.bind(root);
 root.postMessage = (message, ...transfer) => {
   const type = message && message.type;
+  if (type === "server-listener-ready") serverListenerReady = true;
   if (type === "save-all-complete" || type === "save-all-failed") {
     saveAllInFlight = false;
     clearTimeout(saveAllStopTimer);
     saveAllStopTimer = undefined;
     const stop = stopAfterSaveAll;
     stopAfterSaveAll = false;
+    if (recoverySaveId !== null) {
+      const requestId = recoverySaveId;
+      recoverySaveId = null;
+      message = {...message, requestId};
+      if (type === "save-all-complete") {
+        // The existing Java flush may already be in flight. The storage drain joins it and
+        // drains all pending edits before resolving, including the writes from this save.
+        Promise.resolve().then(() => root.__gaiusFsFlush()).then(() => {
+          gaiusPostMessage({type: "storage-flush-ack", requestId, detail: message.detail});
+        }, error => {
+          gaiusPostMessage({type: "storage-flush-error", requestId, detail: String(error)});
+        });
+      }
+    }
+    const queued = queuedRecoverySaveId;
+    queuedRecoverySaveId = null;
     if (stop) {
       // Let the report reach the host before starting the final stop sequence.
       queueMicrotask(() => requestStop());
+    } else if (queued !== null) {
+      queueMicrotask(() => queueSaveAll(queued));
     }
   }
   return gaiusPostMessage(message, ...transfer);
@@ -2075,42 +2096,54 @@ function handleControlMessage(event) {
     return;
   }
   if (message.type === "save-all") {
-    // Page lifecycle events cannot wait for a Worker response. Queue vanilla's save-all on the
-    // integrated-server thread; the Java hook starts the existing storage flush protocol after
-    // saveAllChunks returns, producing storage-flush-ack/storage-flush-error asynchronously.
-    if (stopRequested || stopping) return;
-    // Leave the Worker message callback before entering TeaVM. Some version-specific server
-    // save paths can park while flushing chunks; entering them from the callback would make
-    // JSPI reject the park or leave the integrated server stuck until the page is reloaded.
-    if (saveAllRequestTimer !== undefined) return;
-    if (typeof requestIntegratedServerSave !== "function") {
-      postMessage({
-        type: "save-all-error",
-        detail: "Integrated server save hook is unavailable",
-      });
-      return;
-    }
-    saveAllInFlight = true;
-    saveAllRequestTimer = setTimeout(() => {
-      saveAllRequestTimer = undefined;
-      if (stopRequested || stopping) {
-        saveAllInFlight = false;
-        return;
-      }
-      try {
-        requestIntegratedServerSave();
-      } catch (error) {
-        saveAllInFlight = false;
-        postMessage({
-          type: "save-all-error",
-          detail: String(error && (error.stack || error.message) || error),
-        });
-      }
-    }, 0);
+    queueSaveAll(typeof message.requestId === "string" ? message.requestId : null);
     return;
   }
   if (message.type !== "stop") return;
   requestStop();
+}
+
+function queueSaveAll(requestId) {
+  function fail(detail) {
+    postMessage({type: "save-all-error", requestId, detail});
+  }
+  if (stopRequested || stopping) {
+    if (requestId !== null) fail("Integrated server is stopping");
+    return;
+  }
+  if (saveAllInFlight) {
+    // Never match an already queued lifecycle save to a later recovery request.
+    if (requestId !== null) {
+      if (queuedRecoverySaveId !== null || recoverySaveId !== null) fail("Recovery save already pending");
+      else queuedRecoverySaveId = requestId;
+    }
+    return;
+  }
+  if (!serverListenerReady) {
+    if (requestId !== null) fail("Integrated server is not ready to save");
+    return;
+  }
+  if (typeof requestIntegratedServerSave !== "function") {
+    fail("Integrated server save hook is unavailable");
+    return;
+  }
+  recoverySaveId = requestId;
+  saveAllInFlight = true;
+  // Leave the message callback before entering TeaVM. Some save paths park in JSPI.
+  setTimeout(() => {
+    if (stopRequested || stopping) {
+      saveAllInFlight = false;
+      recoverySaveId = null;
+      if (requestId !== null) fail("Integrated server is stopping");
+      return;
+    }
+    try {
+      requestIntegratedServerSave();
+    } catch (error) {
+      // Use the normal completion handler to release any stop or recovery queued behind us.
+      postMessage({type: "save-all-failed", detail: String(error && (error.stack || error.message) || error)});
+    }
+  }, 0);
 }
 
 function clampDistance(value, fallback) {

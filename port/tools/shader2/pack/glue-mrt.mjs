@@ -373,7 +373,10 @@ glue = once(glue, `    if (currentPipelineValid && boundPipelineHandle !== (hand
       boundPipelineHandle = handle | 0;
       if (entry.packExtra) { var xg = mrt.extraGroup(entry); if (xg) pass.setBindGroup(2, xg); }
     }`, 'setPipeline bind');
-const vertexModule = alternateGlue ? 'acquireShaderModule(entry.vs, heldModules)' : 'shaderModule(entry.vs)';
+// The unified runtime acquires an ephemeral shader module even when TintDrop is disabled.
+// Keep the anchor usable on older staged test sites; once() still requires an exact match.
+const acquiredVertex = 'acquireShaderModule(entry.vs, heldModules)';
+const vertexModule = glue.includes(`vertex: { module: ${acquiredVertex},`) ? acquiredVertex : 'shaderModule(entry.vs)';
 const pipelineLayout = `    var descriptor = {
       label: d.label,
       layout: entry.layouts.pipelineLayout,

@@ -203,6 +203,9 @@
   // Shared linear-memory status block & command batching (?jsbatch=1, default off).
   var batchStatusAddr = 0;
   var batchFenceEpochArmed = 0;
+  var batchSubmittedFenceEpoch = 0;
+  // Java's fence timeline survives an in-place replay. Internal async callbacks still check generation.
+  var batchFenceGeneration = 1;
   var batchCompletedFenceEpoch = 0;
   var batchFailedFenceEpoch = 0;
   var batchBitDv = new DataView(new ArrayBuffer(8));
@@ -226,7 +229,7 @@
     var usable = deviceUsable();
     i32[base] = usable ? 1 : 0;
     i32[base + 1] = (usable && deviceInUse && G.status === 2 && root.__gaiusGpuBackend === "webgpu") ? 1 : 0;
-    i32[base + 2] = (generation + 1) | 0;
+    i32[base + 2] = batchFenceGeneration | 0;
     i32[base + 3] = batchCompletedFenceEpoch | 0;
     i32[base + 4] = batchFailedFenceEpoch | 0;
   }
@@ -326,7 +329,41 @@
   // resources before the next frame resumes.
   var resourceRecords = Object.create(null);
   var RECOVERY_BLOCK_BYTES = 64 * 1024;
-  var RECOVERY_SHADOW_LIMIT = 384 * 1024 * 1024;
+  var DEFAULT_RECOVERY_SHADOW_MIB = 384;
+  // CPU copies of buffer/texture writes that let a lost device be rebuilt in place.
+  // Defaults to 384 MiB independently of gaiusAutoRecover; ?gaiusGpuShadowMiB=<0..384> overrides it.
+  // An eligible local world defaults to save-and-reload. Replay remains available for testing
+  // and for sessions without an active local world.
+  var RECOVERY_SHADOW_LIMIT = DEFAULT_RECOVERY_SHADOW_MIB * 1024 * 1024;
+  var tintDrop = true;
+  var autoRecover = true;
+  var recoverMode = "reload";
+
+  function loadMemoryConfig() {
+    // In the portable HTML the glue script runs before the boot parser.
+    var config = root.__gaiusMemoryConfig || {};
+    tintDrop = root.__gaiusTintDropBuildDisabled !== true && config.gaiusTintDrop !== false;
+    autoRecover = config.gaiusAutoRecover !== false;
+    recoverMode = config.gaiusRecoverMode === "replay" ? "replay" : "reload";
+    var rawShadow = config.gaiusGpuShadowMiB;
+    var shadowMiB = rawShadow == null || (typeof rawShadow === "string" && rawShadow.trim() === "")
+      ? DEFAULT_RECOVERY_SHADOW_MIB : Number(rawShadow);
+    if (!Number.isFinite(shadowMiB) || shadowMiB < 0 || shadowMiB > DEFAULT_RECOVERY_SHADOW_MIB) {
+      shadowMiB = DEFAULT_RECOVERY_SHADOW_MIB;
+    } else {
+      shadowMiB = Math.floor(shadowMiB);
+    }
+    if (!recoveryShadowEnabled()) shadowMiB = 0;
+    RECOVERY_SHADOW_LIMIT = shadowMiB * 1024 * 1024;
+    G.stats.memoryConfig = {
+      gaiusTintDrop: tintDrop,
+      gaiusPoolGrow: config.gaiusPoolGrow !== false,
+      gaiusAutoRecover: autoRecover,
+      gaiusRecoverMode: recoverMode,
+      gaiusGpuShadowMiB: shadowMiB,
+    };
+  }
+
   var recoveryShadowBytes = 0;
   // Opt-out switch (?gpuRecoveryShadow=0) for A/B profiling of CPU-side device-loss recovery
   // shadow copies; default stays enabled (true).
@@ -341,6 +378,19 @@
     }
     return recoveryShadowMode;
   }
+  // Encoder commands consume uploads flushed just before submit (not at encode time).
+  var recoveryEncoderOps = [];
+  // Transient uploads precede the frame command buffer, but never need replay themselves.
+  var recoveryTransientSources = new Set();
+  function clearRecoveryEncoderOps() {
+    recoveryEncoderOps.length = 0;
+    recoveryTransientSources.forEach(function (record) {
+      recoveryShadowBytes -= shadowBytes(record);
+      record.shadowBlocks = null;
+      record.replayable = true;
+    });
+    recoveryTransientSources.clear();
+  }
   // GPU buffer metadata is kept beside the opaque handle.  The WebGPU object does not expose its
   // usage flags, while indirect compute needs to reject a vertex/uniform buffer before encoding.
   var gpuBufferMetadata = Object.create(null);
@@ -350,6 +400,8 @@
   var idleHandle = null;
   var recovering = false;
   var recoveryPromise = null;
+  // A lost renderer cannot keep running while the page asks the Worker to save.
+  G.waitingForRecoveryReload = false;
   var initOptions = null;
 
   function put(object) {
@@ -381,7 +433,7 @@
   }
 
   function shadowWrite(record, offset, source) {
-    if (!record || record.kind !== "buffer" || record.replayable === false || record.transient
+    if (!record || record.kind !== "buffer" || record.replayable === false || (record.transient && !recoveryTransientSources.has(record))
         || !recoveryShadowEnabled()) return;
     var bytes = source instanceof Uint8Array ? source : new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
     var targetOffset = offset;
@@ -451,6 +503,40 @@
       outputOffset += count;
     }
     return out;
+  }
+
+  function isShadowedPoolBuffer(record) {
+    // Index, vertex and uniform pools are populated by CPU uploads or tracked buffer copies.
+    // Do not infer zero for buffers with storage or query-resolve writes from the device.
+    return record && record.kind === "buffer" && (record.usage & 0x70) !== 0 && (record.usage & 0x280) === 0;
+  }
+
+  function mirrorPoolBufferCopy(source, sourceOffset, target, targetOffset, size) {
+    if (!isShadowedPoolBuffer(source) || source.replayable === false || !target || target.kind !== "buffer"
+        || ![sourceOffset, targetOffset, size].every(Number.isSafeInteger) || sourceOffset < 0 || targetOffset < 0
+        || size < 0 || size > source.size - sourceOffset || size > target.size - targetOffset) return false;
+    if (target.replayable === false) return true;
+    // WebGPU zero-initializes unwritten buffer bytes. Copy sparse pages without materializing
+    // the unused part of a growing pool or counting it against the recovery shadow budget.
+    while (size > 0) {
+      var sourcePage = Math.floor(sourceOffset / RECOVERY_BLOCK_BYTES);
+      var targetPage = Math.floor(targetOffset / RECOVERY_BLOCK_BYTES);
+      var lowSource = sourceOffset % RECOVERY_BLOCK_BYTES;
+      var lowTarget = targetOffset % RECOVERY_BLOCK_BYTES;
+      var count = Math.min(size, RECOVERY_BLOCK_BYTES - lowSource, RECOVERY_BLOCK_BYTES - lowTarget);
+      var sourceBlock = source.shadowBlocks[sourcePage];
+      if (sourceBlock) {
+        shadowWrite(target, targetOffset, sourceBlock.subarray(lowSource, lowSource + count));
+        if (target.replayable === false) return true;
+      } else {
+        var targetBlock = target.shadowBlocks[targetPage];
+        if (targetBlock) targetBlock.fill(0, lowTarget, lowTarget + count);
+      }
+      sourceOffset += count;
+      targetOffset += count;
+      size -= count;
+    }
+    return true;
   }
 
   function rememberTextureWrite(record, write) {
@@ -619,6 +705,8 @@
     // on first use (synchronously, with their JS time) and in idle time (asynchronously, with the
     // time from issue to resolution), failures, and draws skipped on an invalid pipeline.
     shaderModules: 0,
+    shaderModulesDropped: 0,
+    shaderModulesLive: 0,
     pipelinesRecorded: 0,
     pipelinesOnDemand: 0,
     pipelineOnDemandMs: 0,
@@ -1205,6 +1293,7 @@
     pipelinePriorityCount = 0;
     pipelineEarlyCount = 0;
     earlyVariants.clear();
+    clearShaderModuleCache();
     pipelinesInflight = 0;
     pipelinesPending = 0;
     // Buffers, textures, views and samplers are independent of pipelines and bind groups.
@@ -1235,6 +1324,11 @@
         });
       } else if (record.kind === "view") {
         var source = get(record.textureHandle);
+        if (source === null) {
+          // A view cannot be used after its backing texture has been destroyed.
+          release(handle);
+          return;
+        }
         var view = source.createView({baseMipLevel: record.baseMip, mipLevelCount: record.mipCount,
           dimension: record.cube ? "cube" : "2d", baseArrayLayer: 0, arrayLayerCount: record.cube ? 6 : 1});
         objects[handle] = view;
@@ -1245,6 +1339,7 @@
         objects[handle] = G.device.createSampler(record.descriptor);
       }
     });
+    clearShaderModuleCache();
     handles.forEach(function (handle) {
       var record = resourceRecords[handle];
       if (!record || record.kind !== "shader") return;
@@ -1276,11 +1371,23 @@
       var record = resourceRecords[handle];
       if (!record || record.kind !== "bindGroup") return;
       var pipeline = get(record.pipelineHandle);
+      // CorePass can keep cached groups after their resources are released. The cache
+      // keys include the resource handles, which are never reused, so these entries
+      // cannot match a draw using the replacement resources.
+      if (pipeline === null || record.entries.some(function (entry) {
+        var dependency = entry.kind === "buffer" ? entry.bufferHandle
+          : entry.kind === "sampler" ? entry.samplerHandle : entry.viewHandle;
+        return get(dependency) === null;
+      })) {
+        release(handle);
+        return;
+      }
       objects[handle] = G.device.createBindGroup({layout: pipeline.groups[record.group], entries: nativeBindGroupEntries(record.entries)});
     });
     pipelinePriorityCount = 0;
     pipelineEarlyCount = 0;
     earlyVariants.clear();
+    clearShaderModuleCache();
     return Promise.all(pipelineValidations).then(function () {
       handles.forEach(function (handle) {
         var record = resourceRecords[handle];
@@ -1292,7 +1399,7 @@
     });
   }
 
-  function finishRecovery(device, adapter, gpu, options, recoveryGeneration) {
+  function finishRecovery(device, adapter, gpu, options, recoveryGeneration, replayFailed) {
     if (terminated || recoveryGeneration !== generation) {
       device.destroy();
       return Promise.resolve(false);
@@ -1304,7 +1411,7 @@
     G.canvasFormat = gpu.getPreferredCanvasFormat();
     if (CANVAS_FORMATS.indexOf(G.canvasFormat) < 0) throw new Error("unsupported canvas format " + G.canvasFormat);
     attachDeviceLoss(device, gpu, options);
-    return rebuildResources().then(function () {
+    return Promise.resolve().then(rebuildResources).then(function () {
       if (terminated || recoveryGeneration !== generation) {
         device.destroy();
         return false;
@@ -1316,13 +1423,18 @@
       G.recovering = false;
       G.lostReason = "";
       G.failure = "";
+      // The lost queue no longer owns these resources. Retire its fences only after the
+      // replacement has rebuilt them, so the client can recycle the old buffers safely.
+      fences.forEach(function (fence) { fence.status = 1; });
+      fencesEncoded.length = 0;
+      batchCompletedFenceEpoch = batchSubmittedFenceEpoch;
       G.status = 2;
       G.stats.deviceRecoveries++;
       root.__gaiusGpuBackend = "webgpu";
       syncBatchStatus();
       note("WebGPU device recovered in session");
       return true;
-    });
+    }, replayFailed);
   }
 
   function startRecovery(reason, gpu, options) {
@@ -1336,6 +1448,7 @@
     G.device = null;
     G.queue = null;
     invalidateRegionEpochs();
+    if (batchFenceEpochArmed !== 0) batchSubmittedFenceEpoch = batchFenceEpochArmed;
     batchFenceEpochArmed = 0;
     batchCompletedFenceEpoch = 0;
     batchFailedFenceEpoch = 0;
@@ -1349,6 +1462,7 @@
     surfaceAcquired = false;
     encoder = null;
     uploadEncoder = null;
+    clearRecoveryEncoderOps();
     pass = null;
     foldedPass = null;
     blit = null;
@@ -1393,6 +1507,65 @@
     // its later loss/error callbacks are ignored once it is no longer G.device.
     try { if (replacedDevice) replacedDevice.destroy(); } catch (_) {}
     var recoveryDevice = null;
+    var lostReason = String(reason && reason.reason || "unknown");
+    if (reason && reason.message) lostReason += ": " + reason.message;
+    function recoveryFailed(error) {
+      try { if (recoveryDevice) recoveryDevice.destroy(); } catch (_) {}
+      if (terminated || recoveryGeneration !== generation) return false;
+      if (G.device === recoveryDevice) { G.device = null; G.queue = null; G.adapter = null; }
+      invalidateRegionEpochs();
+      recovering = false;
+      G.recovering = false;
+      G.stats.deviceRecoveryFailures++;
+      batchFenceGeneration++;
+      fences.forEach(function (fence) { fence.status = -1; });
+      G.status = -1;
+      G.lostReason = lostReason + " (" + String(error && error.message || error) + ")";
+      G.failure = "WebGPU device recovery failed: " + G.lostReason;
+      syncBatchStatus();
+      note(G.failure);
+      showLostPrompt(G.lostReason);
+      return false;
+    }
+    function saveAndReload(detail) {
+      // Keep the main client activation parked; Worker and DOM callbacks remain live.
+      G.waitingForRecoveryReload = true;
+      note("WebGPU save-and-reload recovery: " + detail);
+      return Promise.resolve().then(function () {
+        if (terminated || recoveryGeneration !== generation) return false;
+        if (typeof root.__gaiusAutoRecover !== "function") throw new Error("Automatic recovery unavailable");
+        return root.__gaiusAutoRecover(detail);
+      });
+    }
+    function replayFailed(error) {
+      if (!autoRecover || terminated || recoveryGeneration !== generation) throw error;
+      var discarded = recoveryDevice;
+      recoveryDevice = null;
+      G.device = null; G.queue = null; G.adapter = null;
+      try { discarded.destroy(); } catch (_) {}
+      return saveAndReload(lostReason + " (resource replay failed: " + String(error && error.message || error) + ")");
+    }
+    if (autoRecover) {
+      // A successful WebGPU replay can still yield black terrain and HUD pixels. For a local
+      // world, prefer the existing storage handoff before attempting a device rebuild.
+      if (recoverMode === "reload" && typeof root.__gaiusCanAutoRecover === "function" && root.__gaiusCanAutoRecover()) {
+        recoveryPromise = saveAndReload(lostReason + " (reload mode)").catch(recoveryFailed);
+        return recoveryPromise;
+      }
+      var missingShadow = RECOVERY_SHADOW_LIMIT !== 0 && Object.keys(resourceRecords).find(function (handle) {
+        return resourceRecords[handle].replayable === false;
+      });
+      if (RECOVERY_SHADOW_LIMIT === 0 || missingShadow) {
+        var detail = "recovery shadows disabled";
+        if (missingShadow) {
+          var missing = resourceRecords[missingShadow];
+          detail = missing.kind + " " + missingShadow + (missing.label ? " (" + missing.label + ")" : "")
+            + " has no recovery shadow";
+        }
+        recoveryPromise = saveAndReload(lostReason + " (" + detail + ")").catch(recoveryFailed);
+        return recoveryPromise;
+      }
+    }
     var adapterPromise;
     try { adapterPromise = gpu.requestAdapter({powerPreference: options.powerPreference || "high-performance"}); }
     catch (error) { adapterPromise = Promise.reject(error); }
@@ -1402,25 +1575,9 @@
       if (deviceInfo(adapter).isFallbackAdapter && !options.allowFallback) throw new Error("recovery returned a fallback adapter");
       return deviceRequest(adapter, options).then(function (device) {
         recoveryDevice = device;
-        return finishRecovery(device, adapter, gpu, options, recoveryGeneration);
+        return finishRecovery(device, adapter, gpu, options, recoveryGeneration, replayFailed);
       });
-    }).catch(function (error) {
-      try { if (recoveryDevice) recoveryDevice.destroy(); } catch (_) {}
-      if (terminated || recoveryGeneration !== generation) return false;
-      if (G.device === recoveryDevice) { G.device = null; G.queue = null; G.adapter = null; }
-      invalidateRegionEpochs();
-      recovering = false;
-      G.recovering = false;
-      G.stats.deviceRecoveryFailures++;
-      G.status = -1;
-      G.lostReason = String(reason && reason.reason ? reason.reason : "unknown") + ": "
-        + String(reason && reason.message ? reason.message : "") + " (" + String(error && error.message ? error.message : error) + ")";
-      G.failure = "WebGPU device recovery failed: " + G.lostReason;
-      syncBatchStatus();
-      note(G.failure);
-      showLostPrompt(G.lostReason);
-      return false;
-    });
+    }).catch(recoveryFailed);
     return recoveryPromise;
   }
 
@@ -1490,6 +1647,7 @@
     if (G.initPromise) {
       return G.initPromise;
     }
+    loadMemoryConfig();
     options = options || {};
     initOptions = {powerPreference: options.powerPreference || "high-performance", allowFallback: !!options.allowFallback};
     G.startup.initStart = now();
@@ -1581,6 +1739,7 @@
     G.recovering = false;
     releaseSurfaceGate();
     invalidateRegionEpochs();
+    batchFenceGeneration++;
     if (idleHandle !== null) {
       try {
         if (idleHandleIsRaf && typeof root.clearTimeout === "function") root.clearTimeout(idleHandle);
@@ -1595,6 +1754,7 @@
     pipelinePriorityCount = 0;
     pipelineEarlyCount = 0;
     earlyVariants.clear();
+    clearShaderModuleCache();
     try {
       if (translatorWorker && translatorWorker.terminate) translatorWorker.terminate();
       if (translatorWorker) {
@@ -1621,6 +1781,7 @@
     released = 0;
     resourceRecords = Object.create(null);
     recoveryShadowBytes = 0;
+    clearRecoveryEncoderOps();
     gpuBufferMetadata = Object.create(null);
     gpuIndirectEncoded = Object.create(null);
     try { if (pass) pass.end(); } catch (_) {}
@@ -1756,6 +1917,8 @@
       root.document.exitPointerLock();
     }
   }
+
+  G.showLostPrompt = showLostPrompt;
 
   /** Test hook (?gpuInject=lose-device): loses the device the game renders with. */
   G.loseDevice = function () {
@@ -2105,6 +2268,8 @@
       }
       block.offset = offset + size;
     }
+    // Dawn can detach mapped ranges before delivering device.lost.
+    if (block.mapped.byteLength === 0) return null;
     ring.submitBytes += size;
     return { block: block, offset: offset };
   }
@@ -2180,7 +2345,14 @@
       return 0;
     }
     currentEncoder().copyBufferToBuffer(staged.block.buffer, staged.offset, get(handle), offset, size);
-    shadowWrite(resourceRecords[handle], offset, data);
+    if (RECOVERY_SHADOW_LIMIT !== 0) recoveryEncoderOps.push(function () {
+      var mapped = staged.block.mapped;
+      if (mapped.byteLength >= staged.offset + size) {
+        shadowWrite(resourceRecords[handle], offset, mapped.subarray(staged.offset, staged.offset + size));
+      } else {
+        dropRecoveryShadow(resourceRecords[handle]);
+      }
+    });
     G.stats.ringOrdered++;
     G.stats.ringOrderedBytes += size;
     return 1;
@@ -2474,6 +2646,29 @@
     return rememberResource(handle, {kind: "shader", code: code, label: label || ""});
   };
 
+  // Ephemeral per-device shader module sharing: identical WGSL shares one GPUShaderModule while
+  // pipelines referencing it are actively being created (sync or async), then all JS references
+  // (cache entry and record.module) are dropped so Dawn's ShaderModuleBase::WillDropLastExternalRef
+  // can free Tint's parsed program (~560-720 KiB/module in the GPU process 80 KiB malloc bucket).
+  var shaderModuleCache = new Map();
+  var shaderModuleCacheDevice = null;
+
+  function clearShaderModuleCache() {
+    shaderModuleCache.forEach(function (cached) {
+      if (cached.records) {
+        for (var i = 0; i < cached.records.length; i++) {
+          cached.records[i].module = null;
+        }
+        cached.records.length = 0;
+      }
+      cached.module = null;
+      cached.refs = 0;
+    });
+    shaderModuleCache.clear();
+    shaderModuleCacheDevice = null;
+    G.stats.shaderModulesLive = 0;
+  }
+
   function shaderModule(record) {
     if (record.module === null) {
       var label = record.label;
@@ -2501,6 +2696,90 @@
       record.module = module;
     }
     return record.module;
+  }
+
+  function acquireShaderModule(record, heldModules) {
+    if (!tintDrop) return shaderModule(record);
+    if (shaderModuleCacheDevice !== G.device) {
+      clearShaderModuleCache();
+      shaderModuleCacheDevice = G.device;
+    }
+    var cached = shaderModuleCache.get(record.code);
+    if (cached) {
+      cached.refs++;
+      if (cached.records.indexOf(record) < 0) cached.records.push(record);
+      G.stats.shaderModulesShared = (G.stats.shaderModulesShared || 0) + 1;
+      record.module = cached.module;
+      record.validation = cached.validation;
+      if (heldModules) heldModules.push({ cached: cached, record: record });
+      return cached.module;
+    }
+    var label = record.label;
+    var module = G.device.createShaderModule({ code: record.code, label: label || undefined });
+    G.stats.shaderModules++;
+    var validation = null;
+    if (module.getCompilationInfo) {
+      var modRef = module;
+      validation = Promise.resolve().then(function () {
+        var m = modRef;
+        modRef = null;
+        return m.getCompilationInfo();
+      }).then(function (info) {
+        var errors = [];
+        for (var i = 0; i < info.messages.length; i++) {
+          var message = info.messages[i];
+          if (message.type === "error") {
+            var detail = "WGSL " + label + ":" + message.lineNum + ":" + message.linePos + " " + message.message;
+            note(detail);
+            errors.push(detail);
+          }
+        }
+        return errors.length ? errors.join("; ") : null;
+      }, function (error) {
+        var detail = "WGSL " + label + " compilation info failed: "
+          + String(error && error.message ? error.message : error);
+        note(detail);
+        return detail;
+      });
+    }
+    cached = { code: record.code, module: module, validation: validation, refs: 1, records: [record] };
+    shaderModuleCache.set(record.code, cached);
+    G.stats.shaderModulesLive = shaderModuleCache.size;
+    record.module = module;
+    record.validation = validation;
+    if (heldModules) heldModules.push({ cached: cached, record: record });
+    return module;
+  }
+
+  function releaseShaderModule(cached, record) {
+    if (record) record.module = null;
+    if (!cached) return;
+    cached.refs--;
+    if (cached.refs <= 0) {
+      cached.refs = 0;
+      if (shaderModuleCache.get(cached.code) === cached) {
+        shaderModuleCache.delete(cached.code);
+      }
+      if (cached.records) {
+        for (var i = 0; i < cached.records.length; i++) {
+          cached.records[i].module = null;
+        }
+        cached.records.length = 0;
+      }
+      if (cached.module !== null) {
+        cached.module = null;
+        G.stats.shaderModulesDropped++;
+      }
+      G.stats.shaderModulesLive = shaderModuleCache.size;
+    }
+  }
+
+  function releaseShaderModules(heldModules) {
+    if (!heldModules || !heldModules.length) return;
+    for (var i = 0; i < heldModules.length; i++) {
+      releaseShaderModule(heldModules[i].cached, heldModules[i].record);
+    }
+    heldModules.length = 0;
   }
 
   var layoutCache = {};
@@ -2551,7 +2830,7 @@
   }
 
   /** The GPURenderPipelineDescriptor of a recorded pipeline (creates its shader modules). */
-  function pipelineDescriptor(entry) {
+  function pipelineDescriptor(entry, heldModules) {
     var d = entry.desc;
     var buffers = [];
     for (var i = 0; i < d.buffers.length; i++) {
@@ -2583,8 +2862,8 @@
     var descriptor = {
       label: d.label,
       layout: entry.layouts.pipelineLayout,
-      vertex: { module: shaderModule(entry.vs), entryPoint: d.vsEntry, buffers: buffers },
-      fragment: { module: shaderModule(entry.fs), entryPoint: d.fsEntry, targets: targets },
+      vertex: { module: acquireShaderModule(entry.vs, heldModules), entryPoint: d.vsEntry, buffers: buffers },
+      fragment: { module: acquireShaderModule(entry.fs, heldModules), entryPoint: d.fsEntry, targets: targets },
       primitive: { topology: d.topology, cullMode: d.cull ? "back" : "none", frontFace: "cw" }
     };
     if (entry.depthFormat) {
@@ -2632,11 +2911,14 @@
     // Never bind a pipeline until both its device validation and shader diagnostics settle.
     entry.valid = false;
     entry.validating = true;
+    var heldModules = [];
     G.device.pushErrorScope("validation");
     try {
-      pipeline = G.device.createRenderPipeline(pipelineDescriptor(entry));
+      pipeline = G.device.createRenderPipeline(pipelineDescriptor(entry, heldModules));
     } catch (error) {
       pipelineRejected(entry, String(error && error.message ? error.message : error));
+    } finally {
+      releaseShaderModules(heldModules);
     }
     var validation = Promise.all([
       G.device.popErrorScope(),
@@ -2677,17 +2959,32 @@
   function createPipelineIdle(entry) {
     var start = now();
     var callbackGeneration = generation;
+    var heldModules = [];
     var descriptor;
     try {
-      descriptor = pipelineDescriptor(entry);
+      descriptor = pipelineDescriptor(entry, heldModules);
     } catch (error) {
+      releaseShaderModules(heldModules);
       pipelineRejected(entry, String(error && error.message ? error.message : error));
       pipelineSettled(entry, "failed");
       return;
     }
     entry.state = "creating";
     pipelinesInflight++;
-    G.device.createRenderPipelineAsync(descriptor).then(function (pipeline) {
+    var promise;
+    try {
+      promise = G.device.createRenderPipelineAsync(descriptor);
+    } catch (error) {
+      releaseShaderModules(heldModules);
+      pipelinesInflight--;
+      pipelineRejected(entry, String(error && error.message ? error.message : error));
+      pipelineSettled(entry, "failed");
+      schedulePipelineIdleWork();
+      return;
+    }
+    descriptor = null;
+    promise.then(function (pipeline) {
+      releaseShaderModules(heldModules);
       if (terminated || callbackGeneration !== generation) return;
       pipelinesInflight--;
       if (entry.state === "creating") {
@@ -2698,6 +2995,7 @@
       }
       schedulePipelineIdleWork();
     }, function (error) {
+      releaseShaderModules(heldModules);
       if (terminated || callbackGeneration !== generation) return;
       pipelinesInflight--;
       if (entry.state === "creating") {
@@ -4269,11 +4567,19 @@
   G.copyBufferToBuffer = function (source, sourceOffset, target, targetOffset, size) {
     lastClearDescriptor = null;
     currentEncoder().copyBufferToBuffer(get(source), sourceOffset, get(target), targetOffset, size);
-    var src = shadowRead(resourceRecords[source], sourceOffset, size);
+    if (RECOVERY_SHADOW_LIMIT !== 0) recoveryEncoderOps.push(function () {
+      mirrorBufferCopy(source, sourceOffset, target, targetOffset, size);
+    });
+  };
+
+  function mirrorBufferCopy(source, sourceOffset, target, targetOffset, size) {
+    var sourceRecord = resourceRecords[source];
     var targetRecord = resourceRecords[target];
+    if (mirrorPoolBufferCopy(sourceRecord, sourceOffset, targetRecord, targetOffset, size)) return;
+    var src = shadowRead(sourceRecord, sourceOffset, size);
     if (src && targetRecord) shadowWrite(targetRecord, targetOffset, src);
     else dropRecoveryShadow(targetRecord);
-  };
+  }
 
   G.copyTextureToTexture = function (source, target, mip, destX, destY, sourceX, sourceY, width, height) {
     lastClearDescriptor = null;
@@ -4282,6 +4588,12 @@
       { texture: get(target), mipLevel: mip, origin: { x: destX, y: destY } },
       { width: width, height: height, depthOrArrayLayers: 1 }
     );
+    if (RECOVERY_SHADOW_LIMIT !== 0) recoveryEncoderOps.push(function () {
+      mirrorTextureCopy(source, target, mip, destX, destY, sourceX, sourceY, width, height);
+    });
+  };
+
+  function mirrorTextureCopy(source, target, mip, destX, destY, sourceX, sourceY, width, height) {
     var sourceRecord = resourceRecords[source];
     var targetRecord = resourceRecords[target];
     var texelBytes = textureTexelBytes(targetRecord && targetRecord.format);
@@ -4292,7 +4604,7 @@
     }
     rememberTextureWrite(targetRecord, {mip: mip, layer: 0, x: destX, y: destY,
       width: width, height: height, bytesPerRow: mirrored.bytesPerRow, data: mirrored.data});
-  };
+  }
 
   /**
    * Copies width x height texels from a buffer into layer (array layer or cube face) of a texture
@@ -4318,8 +4630,7 @@
       }
       commands.copyBufferToTexture(layout, destination, { width: width, height: Math.max(height, 1), depthOrArrayLayers: 1 });
       G.stats.textureCopies++;
-      mirrorBufferTextureCopy(bufferHandle, offset, bytesPerRow, textureHandle, mip, layer,
-        x, y, width, Math.max(height, 1));
+      deferTextureCopyShadow();
       return;
     }
     // Batch narrow-row multi-row copies into a single 256-byte-aligned copyBufferToTexture via
@@ -4328,7 +4639,8 @@
     var texRecord = resourceRecords[textureHandle];
     var bpp = textureTexelBytes(texRecord && texRecord.format);
     var rowBytes = width * bpp;
-    if (bpp > 0 && rowBytes > 0 && rowBytes <= bytesPerRow && G.uploadMode === "map") {
+    if (bpp > 0 && rowBytes > 0 && rowBytes <= bytesPerRow && G.uploadMode === "map"
+        && recoveryEncoderOps.length === 0) {
       var paddedBytesPerRow = (rowBytes + 255) & ~255;
       var paddedSize = paddedBytesPerRow * height;
       if (paddedSize <= ring.dedicatedMax) {
@@ -4349,9 +4661,11 @@
             );
             G.stats.textureCopies++;
             G.stats.textureCopyBatched++;
-            if (texRecord) {
-              rememberTextureWrite(texRecord, {mip: mip, layer: layer, x: x, y: y, width: width, height: height,
-                bytesPerRow: bytesPerRow, data: sourceBytes});
+            if (texRecord && RECOVERY_SHADOW_LIMIT !== 0 && recoveryShadowEnabled()) {
+              recoveryEncoderOps.push(function () {
+                rememberTextureWrite(texRecord, {mip: mip, layer: layer, x: x, y: y, width: width, height: height,
+                  bytesPerRow: bytesPerRow, data: sourceBytes});
+              });
             }
             return;
           }
@@ -4367,8 +4681,17 @@
     }
     G.stats.textureCopies++;
     G.stats.textureCopyRows += height;
-    mirrorBufferTextureCopy(bufferHandle, offset, bytesPerRow, textureHandle, mip, layer,
-      x, y, width, height);
+    deferTextureCopyShadow();
+
+    function deferTextureCopyShadow() {
+      if (RECOVERY_SHADOW_LIMIT === 0 || !recoveryShadowEnabled()) return;
+      var source = resourceRecords[bufferHandle];
+      if (source && source.transient) recoveryTransientSources.add(source);
+      recoveryEncoderOps.push(function () {
+        mirrorBufferTextureCopy(bufferHandle, offset, bytesPerRow, textureHandle, mip, layer,
+          x, y, width, Math.max(height, 1));
+      });
+    }
   };
 
   G.submit = function () {
@@ -4409,6 +4732,13 @@
     // Every command buffer recorded so far is in this submission (or dropped with it).
     G.submitCount++;
     G.stats.submitCount = G.submitCount;
+    // Java has flushed the transient arena. Apply the encoded shadows in command order while
+    // ordered writes can still read their mapped staging bytes (unmap detaches those views).
+    try {
+      recoveryEncoderOps.forEach(function (apply) { apply(); });
+    } finally {
+      clearRecoveryEncoderOps();
+    }
     ringBeforeSubmit();
     // A tightly packed texture readback uses one temporary GPU buffer per row.  Retire those
     // buffers even when WebGPU rejects the submission synchronously (for example after device
@@ -4482,6 +4812,7 @@
   function fencesAfterSubmit() {
     var armedEpoch = batchFenceEpochArmed;
     batchFenceEpochArmed = 0;
+    if (armedEpoch !== 0) batchSubmittedFenceEpoch = armedEpoch;
     if (fencesEncoded.length === 0 && armedEpoch === 0) {
       return;
     }
@@ -4651,6 +4982,9 @@
     var rowBytes = width * texelBytes;
     var padded = Math.ceil(rowBytes / 256) * 256;
     var commands = currentEncoder();
+    if (isShadowedPoolBuffer(resourceRecords[bufferHandle]) && RECOVERY_SHADOW_LIMIT !== 0) {
+      recoveryEncoderOps.push(function () { dropRecoveryShadow(resourceRecords[bufferHandle]); });
+    }
     if ((offset % 256) === 0 && (height === 1 || rowBytes === padded)) {
       commands.copyTextureToBuffer(copySource(texture, mip, x, y, layer),
         { buffer: buffer, offset: offset, bytesPerRow: padded, rowsPerImage: height },

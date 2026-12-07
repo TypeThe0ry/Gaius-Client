@@ -2066,7 +2066,60 @@ check("main entry commits Wasm and releases portable JS without allowing a late 
   assert.equal(events.includes("runtime-committed"), false);
 });
 
+check("memory config defaults to shadow 384 MiB independently of feature switches", () => {
+  const logs = [];
+  const consoleSpy = {info: (...args) => logs.push(args.join(" ")), warn() {}, error() {}};
+  const def = createPage({site: SITE, globals: {console: consoleSpy}});
+  assert.deepEqual({...def.window.__gaiusMemoryConfig}, {
+    gaiusTintDrop: true,
+    gaiusPoolGrow: true,
+    gaiusAutoRecover: true,
+    gaiusRecoverMode: "reload",
+    gaiusGpuShadowMiB: 384,
+  });
+  assert.ok(logs.some(line => line.includes("[Gaius memory]") && line.includes('"gaiusGpuShadowMiB":384')),
+    "boot console echo must report gaiusGpuShadowMiB=384");
+
+  const noAuto = createPage({site: SITE, search: "?gaiusAutoRecover=0"});
+  assert.deepEqual({...noAuto.window.__gaiusMemoryConfig}, {
+    gaiusTintDrop: true,
+    gaiusPoolGrow: true,
+    gaiusAutoRecover: false,
+    gaiusRecoverMode: "reload",
+    gaiusGpuShadowMiB: 384,
+  });
+
+  const shadowZero = createPage({site: SITE, search: "?gaiusGpuShadowMiB=0"});
+  assert.deepEqual({...shadowZero.window.__gaiusMemoryConfig}, {
+    gaiusTintDrop: true,
+    gaiusPoolGrow: true,
+    gaiusAutoRecover: true,
+    gaiusRecoverMode: "reload",
+    gaiusGpuShadowMiB: 0,
+  });
+
+  const allCustom = createPage({site: SITE, search: "?gaiusTintDrop=0&gaiusPoolGrow=0&gaiusAutoRecover=0&gaiusGpuShadowMiB=128&gaiusRecoverMode=replay"});
+  assert.deepEqual({...allCustom.window.__gaiusMemoryConfig}, {
+    gaiusTintDrop: false,
+    gaiusPoolGrow: false,
+    gaiusAutoRecover: false,
+    gaiusRecoverMode: "replay",
+    gaiusGpuShadowMiB: 128,
+  });
+
+  const badMode = createPage({site: SITE, search: "?gaiusRecoverMode=unknown"});
+  assert.equal(badMode.window.__gaiusMemoryConfig.gaiusRecoverMode, "reload");
+  assert.equal(def.window.__gaiusCanAutoRecover(), false);
+  assert.equal(noAuto.window.__gaiusCanAutoRecover, undefined);
+
+  for (const bad of ["?gaiusGpuShadowMiB=-1", "?gaiusGpuShadowMiB=999", "?gaiusGpuShadowMiB=abc", "?gaiusGpuShadowMiB="]) {
+    const fallback = createPage({site: SITE, search: bad});
+    assert.equal(fallback.window.__gaiusMemoryConfig.gaiusGpuShadowMiB, 384, `invalid ${bad} must default to 384`);
+  }
+});
+
 const SMOKE_ALLOWLIST = new Set([
+  "memory config defaults to shadow 384 MiB independently of feature switches",
   "main entry commits Wasm and releases portable JS without allowing a late switch",
   "compressed frozen JavaScript stays lazy on Wasm and streams on fallback",
   "missing Wasm features select the frozen JavaScript pair and its server",

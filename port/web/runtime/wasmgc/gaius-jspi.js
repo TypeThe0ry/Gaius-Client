@@ -830,6 +830,23 @@
       return s;
     }
 
+    // Only the page's main activation renders. Keep it suspended while WebGPU replays
+    // resources or the Worker saves for a reload. Other activations remain runnable.
+    function waitingForRecoveryReload(handle) {
+      var gpu = globalThis.GaiusWebGpu;
+      return handle === 0 && gpu && gpu.waitingForRecoveryReload === true;
+    }
+
+    function deferGpuResume(handle, resume) {
+      if (waitingForRecoveryReload(handle)) return true;
+      var gpu = globalThis.GaiusWebGpu;
+      if (handle !== 0 || !gpu || !gpu.recovering) return false;
+      gpu.whenRecovered().then(function () {
+        if (!waitingForRecoveryReload(handle) && !released[handle]) resume();
+      });
+      return true;
+    }
+
     function wake(handle, generation, expected, value) {
       var s = states[handle];
       if (s === undefined || s !== expected || s.generation !== generation || released[handle]) {
@@ -839,6 +856,10 @@
         s.permit = true;
         return false;
       }
+      if (deferGpuResume(handle, function () {
+        scheduler.beginSlice();
+        wake(handle, generation, expected, value);
+      })) return false;
       var resolve = s.resolve;
       s.resolve = null;
       s.reject = null;
@@ -851,22 +872,22 @@
       return true;
     }
 
-    function armParkTimer(s, resolve) {
+    function armParkTimer(handle, s, resolve) {
       var remaining = s.deadline - Date.now();
-      s.timer = setTimeout(function () {
+      function timerReady() {
         s.timer = 0;
-        if (s.resolve !== resolve) {
-          return;
-        }
+        if (s.resolve !== resolve || deferGpuResume(handle, timerReady)) return;
         if (s.deadline - Date.now() > 0) {
-          armParkTimer(s, resolve);
+          armParkTimer(handle, s, resolve);
           return;
         }
         s.resolve = null;
+        s.reject = null;
         s.deadline = 0;
         scheduler.beginSlice();
         resolve(0);
-      }, Math.min(remaining, MAX_TIMER_MS));
+      }
+      s.timer = setTimeout(timerReady, Math.min(remaining, MAX_TIMER_MS));
     }
 
     function suspended() {
@@ -929,7 +950,7 @@
           s.reject = reject;
           if (timeoutMillis > 0) {
             s.deadline = Date.now() + timeoutMillis;
-            armParkTimer(s, resolve);
+            armParkTimer(handle, s, resolve);
           }
         });
       }),
@@ -975,6 +996,7 @@
         suspended();
         return new Promise(function (resolve, reject) {
           var resume = function () {
+            if (deferGpuResume(handle, function () { scheduler.post(resume); })) return false;
             resolve(1);
             return true;
           };
@@ -989,7 +1011,8 @@
         scheduler.stats.frames++;
         suspended();
         return new Promise(function (resolve, reject) {
-          frames.wait(interval, function () {
+          frames.wait(interval, function resumeFrame() {
+            if (deferGpuResume(handle, resumeFrame)) return;
             scheduler.freshSlice();
             resolve(1);
           }, function () {

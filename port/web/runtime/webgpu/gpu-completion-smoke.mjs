@@ -34,6 +34,7 @@ function fixture(search = "", switches = undefined) {
   };
   gpu.device = {
     // The spec's default limits; every real GPUDevice exposes them.
+    features: new Set(["chromium-experimental-multi-draw-indirect"]),
     limits: { maxStorageBufferBindingSize: 134217728, maxComputeWorkgroupsPerDimension: 65535,
       maxBufferSize: 268435456 },
     createTexture(descriptor) { return { ...descriptor, format: descriptor.format }; },
@@ -191,8 +192,8 @@ async function flush() {
   const fakePass = {
     setBindGroup(...args) { binds.push(args); },
     drawIndexedIndirect(buffer, offset) { calls.push(["single", buffer, offset]); },
-    multiDrawIndexedIndirect(buffer, offset, count, stride) {
-      calls.push(["multi", buffer, offset, count, stride]);
+    multiDrawIndexedIndirect(buffer, offset, count, countBuffer) {
+      calls.push(["multi", buffer, offset, count, countBuffer]);
     }
   };
   const group = gpu.__testBindGroup("terrain-multidraw");
@@ -203,7 +204,7 @@ async function flush() {
   assert.deepEqual(Array.from(binds[0][2]).slice(0, 2), [16, 32]);
   assert.deepEqual(calls.map(call => call[0]), ["multi"],
     "the opt-in path submits one native multi-draw call when the pass exposes it");
-  assert.deepEqual(calls[0].slice(2), [12, 3, 20], "native multi-draw preserves offset, count, and stride");
+  assert.deepEqual(calls[0].slice(2), [12, 3, undefined], "native multi-draw preserves offset and count without a count buffer");
   assert.equal(calls[0][1], gpu.debugObject(commandBuffer));
   assert.equal(gpu.stats.indirectMultiDrawCalls, 1);
   assert.equal(gpu.stats.indirectDraws, 3);
